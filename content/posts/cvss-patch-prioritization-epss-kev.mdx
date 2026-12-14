@@ -11,8 +11,6 @@ visibility: "public"
 
 > **Vulnerability Management Focus:** A severity score answers "how bad could this be." Prioritization requires answering "how likely is this to happen to me, specifically, soon." Those are different questions, and CVSS was only ever built to answer the first one.
 
-> **Revised December 2026.** Originally published June 2026, substantially expanded since to cover CISA's BOD 26-04 remediation matrix, EPSS v5, the coverage/effort/efficiency measurements that let you compare prioritization strategies numerically, and a correction to the risk formula the first version of this post recommended. That correction has its own section below, because the error is a common one and worth naming.
-
 **TL;DR:** <Term concept="cvss">CVSS</Term> scores theoretical severity in a vacuum: what would happen if this vulnerability were exploited, assuming nothing about whether it will be. Roughly 6% of published CVEs are ever observed being exploited, and CVSS Base score is close to useless at telling you which ones. Measured head to head, a "patch everything 7.0 and above" policy catches 82.1% of exploited vulnerabilities but requires acting on 58.1% of all CVEs; <Term concept="epss">EPSS</Term> at a threshold of 0.088 catches the same 82% while requiring action on 7.3%. CISA's <Term concept="kev-catalog">KEV catalog</Term> records confirmed exploitation rather than predicting it, and as of BOD 26-04 the federal government no longer uses CVSS for prioritization at all. Combining these signals correctly means routing them through a decision procedure, not multiplying them into a composite number: EPSS outputs calibrated probabilities, CVSS Base scores are ordinal labels wearing decimal clothing, and multiplying the two produces a quantity with no meaning.
 
 ## Introduction
@@ -21,7 +19,7 @@ visibility: "public"
 
 The scale of that gap is measurable. Kenna Security and Cyentia found that the median organization remediates about 15.5% of its open vulnerabilities in a given month, and the bottom quartile remediates less than 6.6%. Against a pool consisting of more than half of everything ever published, those rates are not a staffing failure. They are arithmetic.
 
-This isn't a tooling problem or a staffing problem, the same shape of mistake this blog has covered before with [alert volume](/posts/events-alerts-incidents-soc-filter). It's a measurement problem: CVSS was never built to answer the question most teams are asking of it. This post covers what CVSS actually measures, how to compare prioritization strategies numerically instead of by argument, what EPSS and KEV each contribute, how the federal government's own directive now encodes all of this, and how to combine the pieces without committing the statistical error the first version of this post recommended.
+This isn't a tooling problem or a staffing problem, the same shape of mistake this blog has covered before with [alert volume](/posts/events-alerts-incidents-soc-filter). It's a measurement problem: CVSS was never built to answer the question most teams are asking of it. This post covers what CVSS actually measures, how to compare prioritization strategies numerically instead of by argument, what EPSS and KEV each contribute, how the federal government's own directive now encodes all of this, and how to combine the pieces without committing the statistical error that composite risk scores invite.
 
 ## What CVSS Actually Measures
 
@@ -180,7 +178,7 @@ Same volume of work, aimed at the vulnerabilities the threat data actually suppo
 
 ## Score Laundering: Why You Cannot Just Multiply
 
-The first version of this post recommended thinking about patch risk as `Severity × Likelihood × Exposure`, with CVSS supplying severity and EPSS supplying likelihood. That formula is wrong, it is wrong for an interesting reason, and FIRST has a name for the error: **score laundering**.
+The most natural way to combine these signals is to write down something like `Severity × Likelihood × Exposure`, let CVSS supply severity and EPSS supply likelihood, and sort by the product. It is the formula almost every risk-scoring dashboard reaches for. It is also wrong, wrong for an interesting reason, and FIRST has a name for the error: **score laundering**.
 
 The guidance is unambiguous: "Multiplying EPSS by a CVSS score does not compute probability × severity and is never a good idea."
 
@@ -261,7 +259,7 @@ Four binary decision points produce sixteen combinations, and the directive maps
 
 Several things in that table are worth dwelling on.
 
-**KEV membership does not override everything.** Rows 10, 11 and 12 are all KEV-listed and all get 14 days. Row 4 is KEV-listed, publicly exposed, and still gets 14 days because the impact is partial. The first version of this post described KEV as a short-circuit that jumps the queue regardless of other factors; the directive treats it as one input of four. A KEV entry on an internal asset with partial impact is a two-week job, not a three-day emergency.
+**KEV membership does not override everything.** Rows 10, 11 and 12 are all KEV-listed and all get 14 days. Row 4 is KEV-listed, publicly exposed, and still gets 14 days because the impact is partial. KEV is routinely described as a short-circuit that jumps the queue regardless of other factors; the directive treats it as one input of four. A KEV entry on an internal asset with partial impact is a two-week job, not a three-day emergency.
 
 **Exposure is not the dominant term either.** Compare rows 9 and 1: moving a KEV-listed, automatable, total-control vulnerability off the public internet does not change the deadline at all. Three days and a forensic triage, either way. Compare rows 12 and 4: same deadline. The matrix is not a severity ladder with exposure on top, and single-variable intuitions about it tend to be wrong.
 

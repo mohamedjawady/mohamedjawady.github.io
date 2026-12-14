@@ -1,6 +1,6 @@
 ---
 title: "CVSS Tells You How Bad a Vulnerability Could Be. It Doesn't Tell You What to Patch First."
-description: "CVSS was designed to score theoretical severity, not the odds a vulnerability actually gets exploited. Only about 5-6% of published CVEs ever are, and CVSS score alone barely predicts which ones. What EPSS and CISA's KEV catalog add, and a practical framework for combining severity, likelihood, confirmed exploitation, and your own exposure into an actual patch queue."
+description: "CVSS scores theoretical severity, not the odds a vulnerability gets exploited. Measured against real exploitation data, a CVSS 7-and-above policy achieves 82% coverage at 58% effort; EPSS reaches the same coverage at 7.3%. What EPSS and KEV actually measure, why multiplying them together is a statistical error, how CISA's BOD 26-04 replaced CVSS deadlines with a sixteen-row risk matrix, and how to build a patch queue from all of it."
 date: "2026-06-21"
 author: "Mohamed Habib Jaouadi"
 tags: ["vulnerability-management", "cvss", "epss", "patch-management", "blue-team", "risk", "soc"]
@@ -11,25 +11,37 @@ visibility: "public"
 
 > **Vulnerability Management Focus:** A severity score answers "how bad could this be." Prioritization requires answering "how likely is this to happen to me, specifically, soon." Those are different questions, and CVSS was only ever built to answer the first one.
 
-**TL;DR:** <Term concept="cvss">CVSS</Term> scores theoretical severity in a vacuum: what would happen if this vulnerability were exploited, assuming nothing about whether it will be. Around 5-6% of published CVEs are ever exploited in the wild, and CVSS Base score has weak power to tell you which ones land in that group; plenty of 9.8s never get touched while plenty of 6.xs get weaponized fast. <Term concept="epss">EPSS</Term> predicts exploitation probability from real telemetry, and CISA's <Term concept="kev-catalog">KEV catalog</Term> confirms exploitation that has already started. Real prioritization multiplies severity (CVSS) by likelihood (EPSS) by confirmed exploitation (KEV, which overrides everything) by your own exposure, and a program that only filters by CVSS score is solving a different problem than the one it thinks it's solving.
+> **Revised December 2026.** Originally published June 2026, substantially expanded since to cover CISA's BOD 26-04 remediation matrix, EPSS v5, the coverage/effort/efficiency measurements that let you compare prioritization strategies numerically, and a correction to the risk formula the first version of this post recommended. That correction has its own section below, because the error is a common one and worth naming.
+
+**TL;DR:** <Term concept="cvss">CVSS</Term> scores theoretical severity in a vacuum: what would happen if this vulnerability were exploited, assuming nothing about whether it will be. Roughly 6% of published CVEs are ever observed being exploited, and CVSS Base score is close to useless at telling you which ones. Measured head to head, a "patch everything 7.0 and above" policy catches 82.1% of exploited vulnerabilities but requires acting on 58.1% of all CVEs; <Term concept="epss">EPSS</Term> at a threshold of 0.088 catches the same 82% while requiring action on 7.3%. CISA's <Term concept="kev-catalog">KEV catalog</Term> records confirmed exploitation rather than predicting it, and as of BOD 26-04 the federal government no longer uses CVSS for prioritization at all. Combining these signals correctly means routing them through a decision procedure, not multiplying them into a composite number: EPSS outputs calibrated probabilities, CVSS Base scores are ordinal labels wearing decimal clothing, and multiplying the two produces a quantity with no meaning.
 
 ## Introduction
 
 "Patch everything scored 9 or above" is the instinct almost every vulnerability management program starts with, and it's an understandable one: a single number, sorted descending, gives you a queue. The problem shows up at scale. A mid-size environment can easily carry thousands of open CVEs rated 7.0 or higher at any given time, and treating all of them as equally urgent means treating none of them as urgent, because there's no way to actually clear that queue before the next scan adds more to the top of it.
 
-This isn't a tooling problem or a staffing problem, the same shape of mistake this blog has covered before with alert volume. It's a measurement problem: CVSS was never built to answer the question most teams are asking of it. This post covers what CVSS actually measures, why that measurement correlates weakly with real-world exploitation, and the two additional signals, EPSS and CISA's KEV catalog, that answer the question CVSS can't, before landing on a practical way to combine all of it with your own environment's context.
+The scale of that gap is measurable. Kenna Security and Cyentia found that the median organization remediates about 15.5% of its open vulnerabilities in a given month, and the bottom quartile remediates less than 6.6%. Against a pool consisting of more than half of everything ever published, those rates are not a staffing failure. They are arithmetic.
+
+This isn't a tooling problem or a staffing problem, the same shape of mistake this blog has covered before with [alert volume](/posts/events-alerts-incidents-soc-filter). It's a measurement problem: CVSS was never built to answer the question most teams are asking of it. This post covers what CVSS actually measures, how to compare prioritization strategies numerically instead of by argument, what EPSS and KEV each contribute, how the federal government's own directive now encodes all of this, and how to combine the pieces without committing the statistical error the first version of this post recommended.
 
 ## What CVSS Actually Measures
 
-<Term concept="cvss">CVSS</Term>, the Common Vulnerability Scoring System, is built from three metric groups: Base, Temporal, and Environmental. The Base score captures intrinsic, constant properties of the vulnerability itself: how it's reached (network, adjacent, local, physical), how complex the attack is, what privileges are needed, and what happens to confidentiality, integrity, and availability if it succeeds. The Temporal group is meant to adjust that score for real-world factors like exploit code maturity and available remediation. The Environmental group is meant to let an individual organization reweight everything based on their own asset criticality.
+<Term concept="cvss">CVSS</Term>, the Common Vulnerability Scoring System, is built from three metric groups. In v3.1, the version still dominant in scanner output, these are Base, Temporal, and Environmental. The Base score captures intrinsic, constant properties of the vulnerability itself: how it's reached (network, adjacent, local, physical), how complex the attack is, what privileges are needed, and what happens to confidentiality, integrity, and availability if it succeeds. The Temporal group adjusts that score for real-world factors like exploit code maturity and available remediation. The Environmental group lets an individual organization reweight everything based on their own asset criticality.
 
 In practice, almost nobody uses the second and third groups. NVD and most vendor advisories publish a Base score and stop there, and that's the number that ends up in the scanner dashboard, the ticket, and the SLA policy. This isn't a bug so much as the spec working as designed and then getting used incompletely: the Base score answers "how bad would this be, in the abstract, assuming an attacker with the right position and skill goes after it," and by design it says nothing about whether an attacker actually will, or whether the vulnerable component is even reachable in your specific environment.
 
+The standard's own documentation is unusually direct about this. The CVSS v4.0 User Guide states that Base scores "are designed to measure the severity of a vulnerability and should not be used alone to assess risk," and the v4.0 FAQ puts it more bluntly still: "CVSS-B Base scores are not risk." The gap this post is about is not a discovery by critics of the standard. It is documented by the people who wrote it.
+
+There is also a measurement problem hiding inside the Base score that rarely gets discussed. CVSS produces a number between 0.0 and 10.0, which looks like a ratio-scale quantity and is not one. A 9.8 is not twice as severe as a 4.9, and the gap between 7.0 and 8.0 is not the same quantity of severity as the gap between 8.0 and 9.0. The score is a weighted sum of categorical judgments mapped onto a decimal range for convenience. That distinction matters enormously once people start doing arithmetic with it, which is the subject of a later section.
+
 ## The Correlation Problem
 
-Here's the number that makes this concrete: research from Cyentia, RAND, and Virginia Tech (later corroborated by VulnCheck's more recent data) puts the share of published CVEs ever observed being exploited in the wild at roughly 5-6%. The overwhelming majority of vulnerabilities, including a huge share of the ones scored Critical, are never weaponized at all.
+Here's the number that makes this concrete: analysis of exploitation telemetry from July 2016 through December 2022 found 12,243 unique vulnerabilities with observed exploitation activity against 192,035 published CVEs, or about 6.4%. FIRST's current figures tell the same story from a different angle: the KEV catalog lists roughly 0.5% of all published CVEs, and in any given 30-day window EPSS observes exploitation activity against something like 1.5% to 3% of them. The overwhelming majority of vulnerabilities, including a huge share of the ones scored Critical, are never weaponized at all.
 
-If CVSS score correlated tightly with that 5-6%, filtering by it would still work reasonably well: sort by score, patch the top, and you'd mostly be chasing real risk. It doesn't correlate that tightly. High Base scores show up throughout both groups, exploited and never-exploited, because the score is measuring theoretical impact and reachability, not attacker interest, and attacker interest turns out to be driven by things CVSS doesn't model at all: how easy the vulnerability is to weaponize reliably, how valuable the affected software's install base is to attack, and how much attention it's getting in the exploit-development community.
+If CVSS score correlated tightly with that 6%, filtering by it would still work reasonably well: sort by score, patch the top, and you'd mostly be chasing real risk. It does not correlate. FIRST states the finding plainly: CVSS and EPSS "are empirically uncorrelated," and high CVSS severity scores are "slightly better than random at predicting exploitation activity."
+
+"Slightly better than random" has a number attached to it. In the research behind EPSS v3, every prioritization system was evaluated by the area under its precision-recall curve, which measures how well a score separates the exploited from the non-exploited across all possible thresholds. CVSS v3.x Base score scored a PR-AUC of **0.051**. EPSS v3 scored **0.7795**. For a classification task, 0.051 is not a weak signal in need of tuning. It is close to the floor.
+
+High Base scores show up throughout both groups, exploited and never-exploited, because the score is measuring theoretical impact and reachability, not attacker interest, and attacker interest turns out to be driven by things CVSS doesn't model at all: how easy the vulnerability is to weaponize reliably, how valuable the affected software's install base is to attack, and how much attention it's getting in the exploit-development community.
 
 <div style={{ display: "flex", flexDirection: "column", alignItems: "center", margin: "2.5rem 0" }}>
   <svg viewBox="0 0 640 260" style={{ width: "100%", maxWidth: "600px" }} role="img" aria-label="A strip plot with CVSS score from zero to ten on the horizontal axis and two rows: exploited in the wild, and never exploited. Dots are scattered across the full score range in both rows, showing that high CVSS scores appear in both the exploited and never-exploited groups without a clean separating line.">
@@ -53,24 +65,214 @@ If CVSS score correlated tightly with that 5-6%, filtering by it would still wor
 
 The practical consequence: a policy of "patch everything above 7" means committing enormous remediation effort toward a pool where the overwhelming majority of members will never be attacked, while providing no particular assurance that the CVEs actually being exploited (which are scattered across the score range, not clustered at the top of it) get treated with matching urgency.
 
-## Two Signals That Actually Predict Exploitation
+## How to Measure a Prioritization Strategy
 
-Two things fill the gap CVSS leaves, and they answer different questions.
+Most arguments about vulnerability prioritization are conducted without numbers, which is odd, because the question is empirically testable. Pick a rule. Apply it to every CVE published as of some date. Then look at which CVEs were actually exploited over the following 30 days and count how well the rule did.
 
-<Term concept="epss">EPSS</Term>, the Exploit Prediction Scoring System, is a FIRST-maintained machine learning model that outputs a daily-updated probability, from 0 to 1, that a given CVE will be exploited in the wild within the next 30 days. It's trained on real exploitation telemetry rather than theoretical properties, and its inputs include the CVSS metrics themselves alongside things CVSS never considers: whether public exploit code exists, how much the vulnerability is being discussed and referenced online, the vendor and product involved, and the vulnerability's age. Because it's a probability rather than a severity rating, EPSS answers "how likely is this one, specifically, to be weaponized soon," which is a categorically different question than "how bad would it be if it were."
+FIRST uses three measurements for this, deliberately chosen in place of the standard machine learning terms because they map more directly onto the decision a practitioner is making:
 
-<Term concept="kev-catalog">CISA's KEV catalog</Term> answers a related but distinct question, and it doesn't predict anything: it's a documented list of CVEs CISA has confirmed are being actively exploited right now. Where EPSS is a forecast, KEV membership is a fact already in evidence, which is why it functions less like a score to weigh against others and more like an override. CISA's BOD 26-04 (which supersedes the earlier BOD 22-01) sets binding remediation deadlines for federal civilian agencies on anything added to the catalog, and plenty of non-federal organizations adopt the same list as a floor for their own SLAs, reasoning that a vulnerability confirmed under active attack anywhere shouldn't wait for a normal patch cycle anywhere else.
+| Measure | Definition | Statistical name | The question it answers |
+|---|---|---|---|
+| **Coverage** | The fraction of exploited vulnerabilities your threshold captured | Recall | "Of everything that got attacked, how much did we patch?" |
+| **Efficiency** | The fraction of what you acted on that turned out to be exploited | Precision | "Of everything we patched, how much needed patching?" |
+| **Effort** | The fraction of all vulnerabilities you must act on to reach a given coverage | Workload | "How much work is this rule asking for?" |
 
-## What CVSS Still Gets Right
+Accuracy is deliberately absent, and the reason is worth internalizing: because exploitation is so rare, a rule that predicts "nothing will ever be exploited" and does no work at all scores an accuracy of roughly 97 to 98%. Any metric that a null strategy wins is not measuring the thing you care about.
 
-None of this makes CVSS useless, it just means the score answers one term in a larger equation, not the whole equation. A reasonable way to think about actual patch risk:
+Now the comparison. Holding **coverage** constant at roughly 82%, measured against the state of all published CVEs on 1 December 2022 with exploitation observed over the following 30 days:
 
-**Risk ≈ Severity × Likelihood × Exposure**
+| Strategy | Coverage | Effort | Vulnerabilities to remediate |
+|---|---|---|---|
+| CVSS v3 Base score ≥ 7.0 (High and Critical) | 82.1% | 58.1% | ~110,000 |
+| EPSS v3 ≥ 0.088 | 82.0% | 7.3% | ~14,000 |
 
-CVSS gives you severity: the ceiling on how bad it gets if the vulnerability is exploited successfully. EPSS gives you likelihood: the odds it will be, in the near term, based on what attackers are actually doing. Neither one tells you exposure, which is entirely about your own environment, and no external score, however well-built, can supply that part for you.
+The same protective result for an eighth of the work. That one table is the entire argument of this post in numeric form, and it is why a CVSS-threshold policy is not merely imprecise but specifically, measurably the most expensive available way to reach a given level of coverage.
+
+Flipping the constraint makes the point from the other direction. Holding **effort** constant at about 15% of all CVEs, which is roughly what the median organization can actually process in a month:
+
+| Strategy (at ~15% effort) | Coverage | Efficiency |
+|---|---|---|
+| CVSS v3 Base score ≥ 9.1 | 33.5% | 6.1% |
+| EPSS v2 ≥ 0.037 | 69.9% | 18.5% |
+| EPSS v3 | 90.4% | 24.1% |
+
+At a fixed, realistic budget, the CVSS strategy finds a third of what is being exploited and wastes about 94 cents of every dollar. The EPSS v3 strategy finds nine tenths of it.
+
+It is also instructive to see where each system lands when tuned to its own best single threshold, the one maximising F1:
+
+| System | PR-AUC | Best F1 | Threshold | Efficiency | Coverage | Effort |
+|---|---|---|---|---|---|---|
+| EPSS v3 | 0.7795 | 0.728 | ≥ 0.36 | 78.5% | 67.8% | 3.5% |
+| EPSS v2 | 0.4288 | 0.451 | ≥ 0.16 | 45.5% | 44.8% | 4.0% |
+| EPSS v1 | 0.2998 | 0.361 | ≥ 0.20 | 43.0% | 31.1% | 2.9% |
+| CVSS v3.x Base | 0.0510 | 0.108 | ≥ 9.7 | 6.5% | 32.3% | 13.7% |
+
+CVSS tuned to its own optimum still needs four times the effort of EPSS v3 to find half as much. There is no threshold at which the CVSS Base score becomes a good exploitation predictor, because it is not attempting to be one.
+
+One caveat on all of the above, and it matters: these figures measure **EPSS v3** as evaluated in the 2023 research paper. The production model is now v5. Read them as "this is what the difference in kind looks like when measured properly," not as current performance claims for today's model.
+
+## EPSS, in Detail
+
+<Term concept="epss">EPSS</Term>, the Exploit Prediction Scoring System, outputs a daily-updated probability from 0 to 1 that a given CVE will see exploitation activity in the wild within the next 30 days. It is governed by a Special Interest Group at FIRST, and the scores are now generated by Empirical Security and published freely to the community.
+
+The model is a gradient-boosted tree ensemble (XGBoost) trained under a positive-unlabeled learning framework, which is the appropriate choice when your negative class is not genuinely negative but merely unobserved. The current model works from roughly 2,850 features per vulnerability per day across five categories: exploit code and offensive tooling, public chatter, vulnerability characteristics, age and reference volume, and observed exploitation activity (the last being the outcome label rather than an input). Training runs over about 120 million rows against more than 1.6 million recorded daily exploitation events, with labels sourced from nearly a dozen data partners across four sensor types: endpoint malware telemetry, honeypot infrastructure, IDS/IPS telemetry, and curated threat intelligence feeds.
+
+Two findings from the modelling are worth carrying around in your head, because both contradict intuition.
+
+The single most influential feature, by mean absolute SHAP value, is **the count of references in MITRE's CVE List**. Not the access vector, not the impact metrics, not whether it is remotely reachable. How much people wrote about it. By feature class, the strongest contributor is the existence of published exploit code.
+
+And age runs the opposite direction to the way most programs triage. Vulnerabilities older than two years are exploited at roughly **five times the rate** of vulnerabilities less than a month old, and age contributes more to individual predictions than any other single vulnerability characteristic. A program whose entire attention goes to this month's advisories is looking away from where most exploitation actually happens.
+
+EPSS has shipped five major versions, and the differences between them are large enough that cross-version comparison is a trap:
+
+| Version | Version string | First published | Features | Notes |
+|---|---|---|---|---|
+| v1 | (none) | 2021-04-14 | 16 | Regularized logistic regression; predicted exploitation within one year |
+| v2 | `v2022.01.01` | 2022-02-04 | 1,164 | Moved to XGBoost and to the 30-day window |
+| v3 | `v2023.03.01` | 2023-03-07 | 1,477 | The version measured in the research above |
+| v4 | `v2025.03.14` | 2025-03-17 | ~1,500 | |
+| v5 | `v2026.06.15` | 2026-06-15 | ~2,850 | Current |
+
+If you keep EPSS history for trending, note that **each model version produced a score shift on the date it started publishing**. A score series crossing one of those boundaries reflects a change in methodology, not a change in the vulnerability. The daily CSV carries the model version in a comment line on its first row precisely so you can detect this.
+
+Finally, the scope of the claim is narrower than most people assume. FIRST defines the score as an estimate of the likelihood that "any one of our data partners (and their sensors) will detect, record and share evidence of exploitation activity." That is observed exploitation, not exploitation. A vulnerability being quietly exploited against targets nobody's sensors are watching looks identical, to this model, to one that is not being exploited at all. The model "learns from a sample of actual exploitation, not a census of it," and that sample is biased toward network-detectable attacks on widely-monitored infrastructure, and away from host-based techniques, ICS and OT, medical devices, and anything embedded.
+
+## Probability Is Not Percentile
+
+This is the single most common operational mistake made with EPSS, and it produces errors in both directions.
+
+Every EPSS record carries two numbers. The **probability** is the model's actual output: the estimated chance of observed exploitation in the next 30 days. The **percentile** is a pure rank, defined as the proportion of all scored vulnerabilities with the same score or lower. The transformation runs one way only: you can derive a percentile from a probability, but you cannot recover a probability from a percentile.
+
+The distribution is severely skewed toward zero, because most vulnerabilities genuinely have no observed exploitation activity. The current mean EPSS score is around 2.8% and the median around 0.7%. That skew does something counterintuitive to the mapping:
+
+| Probability | Approximate percentile | Reading |
+|---|---|---|
+| 0.007 (0.7%) | 50th | The median CVE |
+| 0.04 (4%) | 90th | Top tenth of everything published |
+| 0.10 (10%) | ~95th | Top twentieth |
+
+A 10% probability is, in absolute terms, a low number. A manager looking at "9%" sees something that sounds safely ignorable. It sits in the top 5% of all published vulnerabilities.
+
+This blog's post on [NemesIIS](/posts/nemesiis-aspnet-runtime-compilation-rce), the unauthenticated ASP.NET RCE disclosed in December 2026, happens to provide a textbook demonstration. Its score history, straight from FIRST's API:
+
+| Date | Probability | Percentile |
+|---|---|---|
+| 2026-12-09 | 0.09176 (9.18%) | 0.95507 (95.5th) |
+| 2026-12-10 | 0.99064 (99.06%) | 0.99933 (99.9th) |
+| 2026-12-11 | 0.99990 (99.99%) | 0.99987 |
+
+On its first scored day, NemesIIS carried a 9.18% probability. Anyone reading that figure as "9%, so probably fine" was looking at a vulnerability already ranked above 95.5% of everything ever published, which by the next day was a near-certainty and which CISA had already added to KEV.
+
+Worth noting what did *not* cause that overnight jump. Observed exploitation activity feeds EPSS model **training**, not daily scoring; FIRST deliberately excludes it from the daily run to avoid leaking partner telemetry. The move from 9% to 99% reflects newly arrived signal of the kind the model does consume daily: published exploit code, reference volume, chatter across monitored sources. The KEV listing the day before did not cause it either. Both are downstream of the same underlying event.
+
+FIRST's own guidance on reporting is to lead with the probability as a percentage and carry the percentile alongside it, written as `15.3% (92nd)`. If your dashboard shows one number and you cannot tell by looking which of the two it is, you have a bug waiting to happen. And if you compute percentiles against only your own environment's subset of CVEs, say so explicitly: the probability is unchanged by subsetting, but the ranking is not.
+
+There is a related reason EPSS ships no "critical/high/medium" labels at all. Binning a continuous probability throws away the information that makes it useful: with a cutoff at 0.5, two vulnerabilities at 0.499 and 0.501 get treated as differently as two at 0.001 and 0.999. FIRST is also explicit that no threshold carries official blessing, including the popular one: "A threshold of 0.10 (10%) is commonly cited in the field but carries no special authority from EPSS."
+
+If you are migrating from a CVSS-anchored workflow and want a starting threshold matched to your current workload rather than to a round number, FIRST publishes the effort translation:
+
+| Current policy | Share of all CVEs | Equivalent EPSS threshold |
+|---|---|---|
+| CVSS Critical only | ~10% | 90th percentile, about 0.04 |
+| CVSS High and above | ~48% | about 0.008 |
+
+Same volume of work, aimed at the vulnerabilities the threat data actually supports.
+
+## Score Laundering: Why You Cannot Just Multiply
+
+The first version of this post recommended thinking about patch risk as `Severity × Likelihood × Exposure`, with CVSS supplying severity and EPSS supplying likelihood. That formula is wrong, it is wrong for an interesting reason, and FIRST has a name for the error: **score laundering**.
+
+The guidance is unambiguous: "Multiplying EPSS by a CVSS score does not compute probability × severity and is never a good idea."
+
+The reason goes back to measurement scales. Multiplication is only meaningful between quantities on a ratio scale, where ratios between values carry information and zero means zero. An EPSS probability qualifies: 0.40 really is twice 0.20, and 0.0 really does mean no expected exploitation. A CVSS Base score does not: it is an ordinal ranking that has been printed with a decimal point. When you multiply 0.40 by a CVSS of 8.0 and get 3.2, that 3.2 is not a risk magnitude, not a probability, and not comparable to the 3.2 you get from an EPSS of 0.80 against a CVSS of 4.0. The two inputs could hardly be more different in meaning, and the composite hides exactly that difference. Worse, the laundering is one-way: once the composite is in a dashboard column, nobody downstream can recover whether a given value came from "almost certain, moderately bad" or "unlikely, catastrophic." Those two demand completely different responses.
+
+The same objection applies to the other popular composites: multiplying EPSS by an asset criticality tier of 1 to 5, averaging CVSS and EPSS percentile, or adding "+2 if KEV-listed" to a CVSS score. All of them take a calibrated probability and an ordinal label and blend them into something that is neither.
+
+What to do instead is less elegant and considerably more useful: keep the signals separate and route them through a decision procedure, so each one answers the question it can actually answer and the reasoning stays legible. That is what the rest of this post builds, and it is also, as it turns out, exactly what the US federal government switched to in June 2026.
+
+There is one case where arithmetic on EPSS probabilities is legitimate, because it stays inside the probability scale. For a set of vulnerabilities with probabilities `p1...pn`, the chance that at least one of them sees exploitation activity in the next 30 days is:
+
+```text
+P(at least one) = 1 - Π(1 - pi)
+```
+
+For 100 vulnerabilities each scoring 0.05, that comes out to approximately **99.4%**. The expected count is simply the sum of the probabilities, which for the same set is 5. This is the right way to answer "what is the aggregate exposure of this backlog," and it is a genuinely useful number to put in front of leadership, with the caveat that it assumes rough independence and depends on calibration holding at the portfolio level.
+
+It is also the antidote to the most common misreading of a long-tailed distribution: that small probabilities are safe. A hundred 5% vulnerabilities is not a 5% problem.
+
+## KEV: Confirmed Fact, Not Prediction
+
+<Term concept="kev-catalog">CISA's KEV catalog</Term> answers a related but distinct question, and it does not predict anything: it is a documented list of CVEs CISA has confirmed are being actively exploited. Where EPSS is a forecast, KEV membership is a fact already in evidence.
+
+Inclusion requires four conditions: an assigned CVE ID, reliable evidence of active exploitation in the wild, a clear remediation or mitigation path, and significant risk to federal systems. Notably, a public proof of concept is **not** required, which is part of why KEV sometimes lists vulnerabilities that EPSS scores low. CISA aims to update the catalog within 24 hours of confirmation.
+
+Measured with the same yardstick as everything else, KEV has a very distinctive profile:
+
+| Strategy | Effort | Efficiency | Coverage |
+|---|---|---|---|
+| CISA KEV membership | 0.5% | 53.2% | 5.9% |
+| Metasploit module exists | ~1% | 60.5% | 14.9% |
+| CVSS vector "Privileges Required: None" | 70% | 5.1% | 88.1% |
+| CVSS vector mentions code execution | 17% | 11.4% | 48.0% |
+
+KEV is extraordinarily efficient and almost useless as a sole strategy. More than half of what it tells you to patch is genuinely under attack, which no other signal in this post comes close to, and it only ever names about 6% of what is actually being exploited. A program that patches KEV and nothing else is doing the highest-value 0.5% of the work and leaving 94% of real exploitation untouched. KEV is a floor, not a queue.
+
+The same table contains a quietly humbling result: mere presence of a Metasploit module outperformed KEV on both efficiency and coverage in that measurement window. A free, decades-old heuristic beat the authoritative government catalog. That is not an argument against KEV so much as a reminder that "authoritative" and "predictive" are unrelated properties.
+
+One nuance that the blunt advice ("if it's on KEV, patch it") tends to flatten: the KEV signal decays. Recent exploitation activity is a strong indicator of continued near-term exploitation, so a fresh KEV addition genuinely warrants urgency regardless of what EPSS says. But absent other evidence, a vulnerability added to KEV years ago drifts back toward whatever exploitation probability its current features would otherwise predict. A 2021 KEV entry and a 2026 KEV entry are not the same claim about the present, even though catalog membership is binary and permanent.
+
+## BOD 26-04: What Replaced the CVSS Deadline
+
+On 10 June 2026, CISA issued Binding Operational Directive 26-04, "Prioritizing Security Updates Based on Risk." It supersedes and revokes both BOD 19-02 (2019), which set CVSS-based remediation deadlines for internet-accessible systems, and BOD 22-01 (2021), which attached a flat deadline to every KEV entry.
+
+The implementation guidance contains the sentence that makes this post's argument better than this post does: with the revocation of BOD 19-02, "the FCEB no longer requires CVSS use for vulnerability prioritization." CISA's reasoning is that CVSS labels such as Critical and High "do not prescribe specific actions," and it cites the CVSS User Guide line about Base scores not being usable alone to assess risk. The federal government has formally stopped prioritizing by severity score.
+
+What replaced it is not EPSS. The directive does not mention EPSS at all. It is built on SSVC, the Stakeholder-Specific Vulnerability Categorization model from CERT/CC, which asks a small set of decision questions and routes to an action rather than computing a number. BOD 26-04 uses four, evaluated per asset-vulnerability pair:
+
+| Decision point | The question | Who answers it |
+|---|---|---|
+| **Asset Exposure** | Is the vulnerable asset publicly exposed? | The agency, from its own inventory |
+| **KEV Status** | Is the CVE ID on CISA's KEV catalog? | CISA |
+| **Exploit Automation** | Can an adversary automate all the steps necessary to exploit it? | CISA, via Vulnrichment |
+| **Technical Impact** | Does exploitation yield partial or total control of the asset? | CISA, via Vulnrichment |
+
+The definitions are tighter than the questions suggest. *Publicly exposed* means reachable by unauthenticated or untrusted entities over a public network, regardless of physical or logical location. *Total control* means the exploit gives the adversary total control over the behavior of the software, explicitly including cases where it reliably reveals login credentials, which is why Heartbleed-style and Citrixbleed-style credential leaks are assessed as total rather than partial. *Partial control* covers limited control or information exposure, and denial of service is named as a form of it. For automation, a public proof of concept that reliably achieves remote code execution against a vulnerable system is sufficient to answer yes.
+
+Four binary decision points produce sixteen combinations, and the directive maps each to a deadline. This is Table 1 of the directive, which CISA unfortunately publishes only as an image:
+
+| # | Publicly exposed | In KEV | Automatable | Technical impact | Deadline (calendar days) |
+|---|---|---|---|---|---|
+| 1 | Yes | Yes | Yes | Total | **3 days + forensic triage** |
+| 2 | Yes | Yes | Yes | Partial | 3 days |
+| 3 | Yes | Yes | No | Total | **3 days + forensic triage** |
+| 4 | Yes | Yes | No | Partial | 14 days |
+| 5 | Yes | No | Yes | Total | 3 days |
+| 6 | Yes | No | Yes | Partial | 14 days |
+| 7 | Yes | No | No | Total | 14 days |
+| 8 | Yes | No | No | Partial | 60 days |
+| 9 | No | Yes | Yes | Total | **3 days + forensic triage** |
+| 10 | No | Yes | Yes | Partial | 14 days |
+| 11 | No | Yes | No | Total | 14 days |
+| 12 | No | Yes | No | Partial | 14 days |
+| 13 | No | No | Yes | Total | 60 days |
+| 14 | No | No | Yes | Partial | 60 days |
+| 15 | No | No | No | Total | Fix on system upgrade |
+| 16 | No | No | No | Partial | Fix on system upgrade |
+
+Several things in that table are worth dwelling on.
+
+**KEV membership does not override everything.** Rows 10, 11 and 12 are all KEV-listed and all get 14 days. Row 4 is KEV-listed, publicly exposed, and still gets 14 days because the impact is partial. The first version of this post described KEV as a short-circuit that jumps the queue regardless of other factors; the directive treats it as one input of four. A KEV entry on an internal asset with partial impact is a two-week job, not a three-day emergency.
+
+**Exposure is not the dominant term either.** Compare rows 9 and 1: moving a KEV-listed, automatable, total-control vulnerability off the public internet does not change the deadline at all. Three days and a forensic triage, either way. Compare rows 12 and 4: same deadline. The matrix is not a severity ladder with exposure on top, and single-variable intuitions about it tend to be wrong.
+
+**The three-day tier carries an assumption of compromise.** Rows 1, 3 and 9 require not just remediation within three days but a forensic triage to determine whether the system has already been breached. The guidance's suggested sequence is explicit that evidence collection comes before patching, because "premature containment can destroy vital evidence." That is a meaningfully different posture from patching: the directive treats this combination of conditions as grounds to assume you may already be on the wrong side of the incident.
+
+**The deadlines are dynamic.** Removing a system from the internet flips Asset Exposure from Yes to No and shifts the deadline accordingly. A KEV addition shortens it. The clock starts at the earlier of the KEV listing or the agency identifying the vulnerability on an asset, so a vulnerability you have had for three years starts its three-day clock the day CISA lists it.
+
+Working NemesIIS through the matrix shows how fast it resolves in practice. Publicly exposed, since it affects IIS web servers reachable from the internet: yes. In KEV, added 9 December 2026: yes. Automatable, since it needs one unauthenticated crafted request: yes. Technical impact, since it yields code execution as the application identity: total. Row 1, three days plus forensic triage. The CVSS score of 9.8 played no part in that determination.
 
 <div style={{ display: "flex", flexDirection: "column", alignItems: "center", margin: "2.5rem 0" }}>
-  <svg viewBox="0 0 640 280" style={{ width: "100%", maxWidth: "600px" }} role="img" aria-label="Four labeled inputs, CVSS as severity ceiling, EPSS as likelihood, the KEV catalog as confirmed exploitation which overrides the others, and asset exposure as your own environment's context, all feeding into a single patch priority queue.">
+  <svg viewBox="0 0 640 280" style={{ width: "100%", maxWidth: "600px" }} role="img" aria-label="Four labeled inputs, CVSS as severity ceiling, EPSS as predicted likelihood, the KEV catalog as confirmed exploitation history, and asset exposure as your own environment's context, all feeding into a single patch priority queue ranked by a decision procedure rather than a composite score.">
     <defs>
       <marker id="cvssArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
         <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor" opacity="0.5" />
@@ -86,7 +288,7 @@ CVSS gives you severity: the ceiling on how bad it gets if the vulnerability is 
 
     <rect x="30" y="164" width="150" height="56" rx="9" fill="#ef4444" fillOpacity="0.18" stroke="#ef4444" strokeWidth="1.6" />
     <text x="105" y="188" textAnchor="middle" fill="currentColor" fontSize="11.5" fontWeight="bold">KEV catalog</text>
-    <text x="105" y="204" textAnchor="middle" fill="currentColor" fontSize="9" opacity="0.7">confirmed, overrides all</text>
+    <text x="105" y="204" textAnchor="middle" fill="currentColor" fontSize="9" opacity="0.7">confirmed history</text>
 
     <rect x="30" y="236" width="150" height="34" rx="9" fill="#8b5cf6" fillOpacity="0.16" stroke="#8b5cf6" strokeWidth="1.4" />
     <text x="105" y="257" textAnchor="middle" fill="currentColor" fontSize="10.5" fontWeight="bold">Asset exposure</text>
@@ -98,47 +300,366 @@ CVSS gives you severity: the ceiling on how bad it gets if the vulnerability is 
 
     <rect x="350" y="105" width="260" height="70" rx="12" fill="#10b981" fillOpacity="0.14" stroke="#10b981" strokeWidth="1.8" />
     <text x="480" y="135" textAnchor="middle" fill="currentColor" fontSize="13" fontWeight="bold">Patch priority queue</text>
-    <text x="480" y="155" textAnchor="middle" fill="currentColor" fontSize="9.5" opacity="0.7">ranked by risk, not by score alone</text>
+    <text x="480" y="155" textAnchor="middle" fill="currentColor" fontSize="9.5" opacity="0.7">a decision procedure, not a product</text>
   </svg>
-  <p style={{ fontSize: "0.85rem", opacity: 0.7, marginTop: "0.75rem" }}>KEV membership should short-circuit the ranking. Everything else genuinely gets weighed.</p>
+  <p style={{ fontSize: "0.85rem", opacity: 0.7, marginTop: "0.75rem" }}>Four signals, four different kinds of claim. They are routed, not multiplied.</p>
 </div>
 
 ## The Context Layer No Score Can Give You
 
-Exposure is the term every external score has to leave blank, and it's frequently the term that matters most. A 9.8 in a component that isn't internet-facing, sits behind a compensating control, or isn't even loaded in your specific deployment carries a different real risk than the same 9.8 sitting on an unpatched, internet-reachable crown-jewel system. This is the same asset-first thinking this blog's post on threat modeling argues for: you can't reason about which threats matter until you know what you actually have and where it sits, and the same logic applies one level down, to which specific vulnerabilities on those assets matter.
+Exposure is the term every external score has to leave blank, and it is frequently the term that matters most. A 9.8 in a component that is not internet-facing, sits behind a compensating control, or is not even loaded in your specific deployment carries a different real risk than the same 9.8 sitting on an unpatched, internet-reachable crown-jewel system. This is the same asset-first thinking this blog's post on [threat modeling](/posts/threat-modeling-cti) argues for: you cannot reason about which threats matter until you know what you actually have and where it sits, and the same logic applies one level down, to which specific vulnerabilities on those assets matter.
 
-Building this layer means maintaining, at minimum, an accurate map of what's internet-facing, which systems hold or touch the organization's most sensitive data, and which compensating controls are actually in place (not just documented) for each. That map is unglamorous work compared to standing up an EPSS feed, but it's the one input in the equation that nobody else can supply, because it's specific to your environment in a way no external score can be.
+FIRST frames the local work as three checks that convert a population-level score into something specific to your organization:
+
+**Presence.** A high EPSS score on a vulnerability you do not have does not matter at all. Cross-reference against what is actually discovered in your environment before anything else, because this check eliminates the overwhelming majority of the feed.
+
+**Reachability.** A vulnerability you do have is only exploitable if the conditions for exploitation are achievable by an attacker: network exposure, authentication requirements, and compensating controls genuinely in place rather than documented.
+
+**Consequence.** Exploitation on a system holding sensitive data, or one that is well-connected enough to serve as a pivot, carries different weight than the same vulnerability on an isolated, low-value asset.
+
+The intersection of a high score with confirmed presence, confirmed reachability, and high consequence is where remediation effort produces the most risk reduction. Any one of the three being absent reduces urgency regardless of the score, which is the formal version of why "patch everything above 7" wastes so much effort: it is scoring the vulnerability without ever asking the three questions that decide whether the score applies to you.
+
+Building this layer means maintaining, at minimum, an accurate map of what is internet-facing, which systems hold or touch the organization's most sensitive data, and which compensating controls are actually in place for each. That map is unglamorous work compared to standing up an EPSS feed, but it is the one input nobody else can supply. It is also, not coincidentally, what BOD 26-04 spends most of its page count mandating: continuous tagging of every asset reachable from outside the network, seven-day reporting cadence for agencies without automation, quarterly attestation of publicly exposed addresses. CISA evidently concluded that the inventory, not the scoring, was the hard part.
 
 ## A Practical Prioritization Framework
 
-Put the pieces together into an actual decision order:
+Put the pieces together into a decision order. Each step asks a question that the available data can actually answer, and nothing gets multiplied.
 
-1. **Is it in the KEV catalog?** If yes, it goes to the front of the queue regardless of CVSS score. Confirmed exploitation happening now beats a predicted score every time; this is the one case where the ranking gets overridden rather than weighed.
-2. **If not, check EPSS.** A high EPSS score on an internet-facing or crown-jewel asset is urgent even if the CVSS score is moderate. A high EPSS score on an isolated, low-value asset is still worth tracking, but with less urgency.
-3. **High CVSS but low EPSS and low exposure** can usually wait for the normal patch cycle. This is the category that traditional "patch everything above 7" policies waste the most effort on: severe in theory, unlikely in practice, and not exposed even if it did happen.
-4. **Compensating controls change the math at any step.** A WAF rule blocking the specific request pattern, network segmentation that makes the vulnerable service unreachable, or a disabled feature flag can lower urgency even for a KEV-listed, high-EPSS finding, provided the control is verified rather than assumed.
+1. **Is it present, and is it reachable?** Before any score enters the conversation, filter to vulnerabilities that exist in your environment on assets an attacker can get to. This step removes most of the feed and costs nothing but inventory accuracy.
+2. **Is it in the KEV catalog, and was it added recently?** A fresh KEV addition is confirmed, current exploitation and warrants emergency handling regardless of what any prediction says. An old KEV entry is weaker evidence about the present than its permanent catalog membership implies.
+3. **What does the BOD 26-04 matrix say?** Even outside the federal government, the four decision points are a defensible, externally-maintained ranking function, and three of the four inputs are published for free via Vulnrichment. Adopting the matrix means your SLA logic is auditable and has an authority to point at when someone asks why a Critical got 60 days.
+4. **Where does EPSS put it?** Carry both numbers. Use the probability for aggregate reasoning about your backlog and the percentile for ranking within a tier. Pick a threshold from your actual remediation capacity rather than from a round number, using the effort translation above.
+5. **What is the consequence if it lands?** This is where CVSS legitimately re-enters, as a ceiling on impact rather than a ranking of urgency, alongside your own asset criticality. It is the right tiebreaker between two items that have reached this step together, and the wrong first question.
+6. **Do compensating controls change the answer?** A WAF rule blocking the specific request pattern, segmentation that makes the service unreachable, or a disabled feature can lower urgency even for a KEV-listed, high-EPSS finding, provided the control is verified rather than assumed. Verified is doing real work in that sentence.
 
-The point of running it in this order isn't that CVSS becomes irrelevant, it's that CVSS answers the first, least differentiating term in the equation, and a program that stops there is optimizing for a number that only weakly tracks the outcome it actually cares about.
+The point of running it in this order is not that CVSS becomes irrelevant. It is that CVSS answers the last question rather than the first, and a program that starts there is sorting by the one available signal with no demonstrated relationship to the outcome it cares about.
+
+## Implementing It
+
+None of this requires a commercial platform. The three external feeds are free, and the join is straightforward.
+
+The EPSS API is appropriate for individual lookups and for score history:
+
+```bash
+# Current score for one CVE
+curl -s 'https://api.first.org/data/v1/epss?cve=CVE-2026-142748' | jq '.data[0]'
+
+# Score history, which is how you catch a vulnerability that is climbing
+curl -s 'https://api.first.org/data/v1/epss?cve=CVE-2026-142748&scope=time-series' \
+  | jq -r '.data[0]["time-series"][] | [.date, .epss, .percentile] | @tsv'
+
+# Everything above a threshold, paginated
+curl -s 'https://api.first.org/data/v1/epss?epss-gt=0.5&limit=100' | jq '.total'
+```
+
+For anything involving your whole estate, pull the daily bulk file instead of hammering the API. Note the redirect, which is why `-L` is mandatory:
+
+```bash
+curl -sL -o epss.csv.gz https://epss.empiricalsecurity.com/epss_scores-current.csv.gz
+gunzip -c epss.csv.gz | head -3
+# #model_version:v2026.06.15,score_date:2026-12-14T...
+# cve,epss,percentile
+# CVE-2026-142748,0.999900000,0.999870000
+
+curl -sL -o kev.json https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json
+```
+
+That first comment line is the model version, and it is worth parsing and storing rather than skipping, for the reason given earlier: a score series that crosses a version boundary contains a discontinuity that is not about the vulnerability.
+
+The join below takes a scanner export and produces a BOD 26-04 deadline per finding. It reads asset exposure from your own inventory, because that is the one input no feed can supply.
+
+<CollapsibleCode title="Python: join scanner findings against EPSS, KEV and Vulnrichment, then apply Table 1" language="python">
+
+```python
+#!/usr/bin/env python3
+"""Rank scanner findings by BOD 26-04 Table 1, with EPSS as the in-tier sort key.
+
+Inputs:
+  findings.csv   cve_id,asset_id            (from your scanner)
+  assets.csv     asset_id,publicly_exposed  (from your inventory; true/false)
+  epss.csv       the daily bulk file, gunzipped
+  kev.json       CISA's KEV feed
+  vulnrichment/  a clone of github.com/cisagov/vulnrichment
+
+Table 1 is transcribed from the directive. CISA publishes it only as an image,
+so verify it against the original before relying on this for compliance.
+"""
+
+import csv
+import json
+import sys
+from datetime import date, timedelta
+from pathlib import Path
+
+# (publicly_exposed, in_kev, automatable, total_impact) -> (days, forensic_triage)
+# None for days means "fix on next system upgrade".
+TABLE_1 = {
+    (True,  True,  True,  True):  (3,    True),
+    (True,  True,  True,  False): (3,    False),
+    (True,  True,  False, True):  (3,    True),
+    (True,  True,  False, False): (14,   False),
+    (True,  False, True,  True):  (3,    False),
+    (True,  False, True,  False): (14,   False),
+    (True,  False, False, True):  (14,   False),
+    (True,  False, False, False): (60,   False),
+    (False, True,  True,  True):  (3,    True),
+    (False, True,  True,  False): (14,   False),
+    (False, True,  False, True):  (14,   False),
+    (False, True,  False, False): (14,   False),
+    (False, False, True,  True):  (60,   False),
+    (False, False, True,  False): (60,   False),
+    (False, False, False, True):  (None, False),
+    (False, False, False, False): (None, False),
+}
+
+
+def load_epss(path):
+    """Returns {cve: (probability, percentile)}. Skips the model-version comment."""
+    scores = {}
+    with open(path, newline="", encoding="utf-8") as fh:
+        first = fh.readline()
+        if not first.startswith("#"):
+            fh.seek(0)
+        else:
+            print(f"EPSS model: {first.strip().lstrip('#')}", file=sys.stderr)
+        for row in csv.DictReader(fh):
+            scores[row["cve"]] = (float(row["epss"]), float(row["percentile"]))
+    return scores
+
+
+def load_kev(path):
+    """Returns {cve: date_added}. The date matters: the KEV signal decays."""
+    with open(path, encoding="utf-8") as fh:
+        catalog = json.load(fh)
+    return {
+        v["cveID"]: date.fromisoformat(v["dateAdded"])
+        for v in catalog["vulnerabilities"]
+    }
+
+
+def load_vulnrichment(root):
+    """Extracts SSVC Automatable and Technical Impact from CISA's ADP containers.
+
+    Missing data defaults follow CISA's own guidance: Automatable defaults to
+    'no' and Technical Impact to 'total' for CVEs absent from the enrichment.
+    """
+    decisions = {}
+    for path in Path(root).rglob("CVE-*.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        cve = record.get("cveMetadata", {}).get("cveId")
+        if not cve:
+            continue
+        for adp in record.get("containers", {}).get("adp", []):
+            for metric in adp.get("metrics", []):
+                ssvc = metric.get("other", {})
+                if ssvc.get("type") != "ssvc":
+                    continue
+                options = {
+                    k: v
+                    for option in ssvc.get("content", {}).get("options", [])
+                    for k, v in option.items()
+                }
+                decisions[cve] = (
+                    options.get("Automatable", "no").lower() == "yes",
+                    options.get("Technical Impact", "total").lower() == "total",
+                )
+    return decisions
+
+
+def main():
+    epss = load_epss("epss.csv")
+    kev = load_kev("kev.json")
+    vulnrichment = load_vulnrichment("vulnrichment")
+
+    with open("assets.csv", newline="", encoding="utf-8") as fh:
+        exposure = {
+            row["asset_id"]: row["publicly_exposed"].strip().lower() == "true"
+            for row in csv.DictReader(fh)
+        }
+
+    today = date.today()
+    results = []
+
+    with open("findings.csv", newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            cve, asset = row["cve_id"], row["asset_id"]
+
+            exposed = exposure.get(asset, False)
+            kev_date = kev.get(cve)
+            automatable, total_impact = vulnrichment.get(cve, (False, True))
+
+            days, triage = TABLE_1[(exposed, kev_date is not None, automatable, total_impact)]
+
+            # The clock starts at the earlier of KEV listing or local discovery.
+            # Using today as a stand-in for discovery; use your real scan date.
+            clock_start = min(kev_date, today) if kev_date else today
+            due = clock_start + timedelta(days=days) if days is not None else None
+
+            probability, percentile = epss.get(cve, (0.0, 0.0))
+
+            results.append({
+                "cve": cve,
+                "asset": asset,
+                "tier_days": days,
+                "due": due.isoformat() if due else "on upgrade",
+                "overdue": bool(due and due < today),
+                "forensic_triage": triage,
+                "epss": probability,
+                "percentile": percentile,
+            })
+
+    # Sort by tier first, then EPSS within the tier. Never by their product.
+    results.sort(key=lambda r: (r["tier_days"] if r["tier_days"] else 9999,
+                                -r["epss"]))
+
+    writer = csv.DictWriter(sys.stdout, fieldnames=list(results[0].keys()))
+    writer.writeheader()
+    writer.writerows(results)
+
+    # Aggregate exposure across the whole backlog, which is legitimate because
+    # it stays entirely inside the probability scale.
+    residual = 1.0
+    for r in results:
+        residual *= (1.0 - r["epss"])
+    print(
+        f"\n{len(results)} findings. P(at least one exploited in 30d) = "
+        f"{1 - residual:.4f}; expected count = {sum(r['epss'] for r in results):.1f}",
+        file=sys.stderr,
+    )
+
+
+if __name__ == "__main__":
+    main()
+```
+
+</CollapsibleCode>
+
+Two details in that script are load-bearing and easy to get wrong elsewhere. The sort key is `(tier, -epss)`, a lexicographic sort that ranks within tiers rather than across them, which keeps the probability and the ordinal decision cleanly separated. And the missing-data defaults match CISA's own: for a CVE with no enrichment, Automatable is treated as "no" and Technical Impact as "total," which is the conservative pairing. CISA commits to always publishing enrichment for KEV-listed CVE IDs, so the gaps fall among the lower-risk population by construction.
+
+If your findings live in a SIEM or a warehouse rather than a CSV, the same logic expresses cleanly in SQL:
+
+```sql
+-- EPSS and KEV joined to findings, tiered by the three CISA-supplied
+-- decision points plus local exposure. Deliberately no composite score.
+SELECT
+    f.cve_id,
+    f.asset_id,
+    CASE
+        WHEN a.publicly_exposed AND k.cve_id IS NOT NULL
+             AND v.automatable AND v.total_impact      THEN 3
+        WHEN a.publicly_exposed AND k.cve_id IS NOT NULL
+             AND v.automatable                         THEN 3
+        WHEN a.publicly_exposed AND k.cve_id IS NOT NULL
+             AND v.total_impact                        THEN 3
+        WHEN a.publicly_exposed AND NOT (k.cve_id IS NOT NULL)
+             AND v.automatable AND v.total_impact      THEN 3
+        WHEN k.cve_id IS NOT NULL AND v.automatable
+             AND v.total_impact                        THEN 3
+        WHEN a.publicly_exposed AND NOT (k.cve_id IS NOT NULL)
+             AND NOT v.automatable AND NOT v.total_impact THEN 60
+        WHEN NOT a.publicly_exposed AND NOT (k.cve_id IS NOT NULL)
+             AND v.automatable                         THEN 60
+        WHEN NOT a.publicly_exposed AND NOT (k.cve_id IS NOT NULL)
+             AND NOT v.automatable                     THEN NULL
+        ELSE 14
+    END                                     AS tier_days,
+    k.date_added                            AS kev_added,
+    e.probability                           AS epss_probability,
+    e.percentile                            AS epss_percentile
+FROM findings f
+JOIN assets a        ON a.asset_id = f.asset_id
+LEFT JOIN kev k      ON k.cve_id   = f.cve_id
+LEFT JOIN epss e     ON e.cve_id   = f.cve_id
+LEFT JOIN vulnrichment v ON v.cve_id = f.cve_id
+ORDER BY tier_days NULLS LAST, e.probability DESC;
+```
+
+A note on operating this: the thing worth alerting on is not a high score but a **moving** one. A CVE you already have, which jumps two orders of magnitude in a day the way NemesIIS did, is the signal that something changed in the world. A nightly diff of yesterday's EPSS file against today's, filtered to CVEs present in your environment, is a few lines of code and is the highest-value alert in this entire pipeline.
+
+```bash
+# CVEs in your environment whose EPSS probability moved sharply overnight
+join -t, -1 1 -2 1 \
+  <(tail -n +2 epss-yesterday.csv | sort -t, -k1,1) \
+  <(tail -n +2 epss-today.csv     | sort -t, -k1,1) \
+  | awk -F, '$4 - $2 > 0.2 { printf "%s  %.4f -> %.4f\n", $1, $2, $4 }' \
+  | grep -Ff my-cve-list.txt
+```
+
+## Where This Breaks
+
+Every signal in this post has a failure mode worth stating plainly, because a prioritization program built on unexamined trust in any of them inherits its blind spots.
+
+| Signal | What it misses |
+|---|---|
+| CVSS Base | Whether anyone will ever attack it, and whether you are exposed |
+| EPSS | Your environment entirely; exploitation nobody's sensors observe; anything in a poorly-monitored technology class |
+| KEV | 94% of what is actually being exploited; whether a years-old listing still describes the present |
+| BOD 26-04 matrix | Granularity below four binary decision points; anything about your data sensitivity or business context |
+| Asset inventory | Whatever you did not know you had, which is the part that gets you |
+
+EPSS deserves the most scrutiny here because it is the signal this post most strongly recommends adopting. It is a **population-level** estimate and FIRST says so directly: "The score is an accurate population-level estimate; it is not a statement about any specific instance or exposure." A vulnerability in software you run on 4,000 internet-facing hosts and a vulnerability in software you do not run at all can carry the same EPSS score, because the score is not about you. Treating EPSS as a risk score rather than as the threat-likelihood term inside one is the same category error as treating CVSS as a risk score, just with better calibration.
+
+The observation bias is the subtler problem. EPSS learns from the sensors of about a dozen partners, which are good at seeing network-delivered attacks against commodity internet-facing software and poor at seeing host-based techniques, targeted intrusions against specific organizations, and anything in ICS, OT, medical, automotive, or embedded environments. Nor can those sensors reliably distinguish researcher scanning and commercial scanning from genuinely malicious exploitation. If your threat model is a specific adversary targeting you in particular, as opposed to opportunistic mass exploitation, EPSS is modelling a different phenomenon than the one you are defending against, and it will be systematically optimistic about the vulnerabilities that matter most to you. That is the point at which this stops being a vulnerability management problem and becomes a [threat intelligence](/posts/cti-foundations-what-is-cti-and-why-it-matters) one.
+
+The nirvana fallacy is the last trap, and FIRST names it: none of these signals is perfect, and the alternative on offer is not perfection but the CVSS threshold, which is measurably worse. Every fixed rule is making a predictive claim. "Patch all Critical" is a prediction. "Patch all KEV" is a prediction. EPSS differs mainly in that it states its claim explicitly as a probability and then publishes measurements of how well the claim held up.
 
 ## CVSS v4.0's Attempt to Fix This
 
-Worth noting in fairness to the standard: CVSS v4.0, released by FIRST in late 2023, is a direct response to exactly this criticism. It introduces a Threat metric group (centered on exploit maturity) as a first-class part of the scoring rubric rather than an optional add-on, and it deliberately stops collapsing Base, Threat, and Environmental factors into one blended number, publishing them as separate, explicitly labeled scores instead. That's a real acknowledgment from the standard's own maintainers that a single context-free number was being over-relied on. Adoption is still catching up: most scanners, dashboards, and NVD entries a team encounters day to day are still reporting Base scores under v3.1, which means the practical fix for most organizations, today, is still combining CVSS with EPSS and KEV externally rather than waiting for the scoring standard itself to absorb the fix.
+Worth noting in fairness to the standard: CVSS v4.0, released by FIRST in late 2023, is a direct response to exactly this criticism. It promotes exploit maturity into a first-class Threat metric group rather than an optional add-on, and it deliberately stops collapsing everything into one blended number. The new nomenclature is the substantive part of that change:
+
+| Notation | Includes | What it is for |
+|---|---|---|
+| **CVSS-B** | Base only | Intrinsic severity. What NVD publishes. Not risk. |
+| **CVSS-BT** | Base + Threat | Severity adjusted for exploit maturity |
+| **CVSS-BE** | Base + Environmental | Severity adjusted for your deployment |
+| **CVSS-BTE** | All three | The complete picture the standard intends |
+
+Making the suffix mandatory is a quiet but real fix, because it means a bare score can no longer silently pass as a complete assessment: `CVSS-B 9.8` announces what it has left out in a way that `9.8` never did.
+
+Adoption is still catching up, and the gap is wide. Most scanners, dashboards, and NVD entries a team encounters day to day still report v3.1 Base scores, which means the practical fix for most organizations today remains combining CVSS with EPSS and KEV externally rather than waiting for the scoring standard to absorb the fix. And it is worth being clear about what v4.0 does not claim to do: even a fully specified CVSS-BTE is a severity assessment incorporating threat context, not an exploitation probability. The Threat group asks whether exploit code exists, not what the odds are that it gets used against you in the next month. EPSS is still answering a question CVSS does not ask.
 
 ## Conclusion
 
-CVSS answers "how bad could this be," and it answers that question well; it was never built to answer "how likely is this to actually happen to me, soon." Treating the Base score as a complete prioritization signal means optimizing for a number that, on its own, barely distinguishes the roughly 6% of CVEs that get exploited from the roughly 94% that never do. EPSS supplies the likelihood term. The KEV catalog supplies confirmed fact where prediction isn't even necessary. Your own asset exposure supplies the term no external score ever could. A patch queue built from all four is solving the actual problem. A patch queue built from CVSS alone is solving a simpler, related problem that happens to share a queue with it.
+CVSS answers "how bad could this be," and it answers that question well; it was never built to answer "how likely is this to actually happen to me, soon." Treating the Base score as a complete prioritization signal means optimizing for a number with a PR-AUC of 0.051 against the outcome you care about, and paying 58% effort for coverage that costs 7.3% by other means.
+
+EPSS supplies the likelihood term, as a calibrated probability that should be read alongside its percentile and never multiplied by an ordinal severity label. The KEV catalog supplies confirmed fact where prediction is unnecessary, at extraordinary efficiency and very low coverage, with a signal that decays as entries age. The BOD 26-04 matrix supplies a defensible, externally maintained routing function over four decision points, and demonstrates that the federal government has stopped prioritizing by severity score entirely. Your own asset inventory supplies presence, reachability, and consequence, which is the part no external score ever could and the part CISA spends most of its directive mandating.
+
+A patch queue built by routing all of these through a decision procedure is solving the actual problem. A patch queue built by multiplying them together is solving a different problem and has thrown away the information needed to tell the difference. And a patch queue built from CVSS alone is solving a simpler, related problem that happens to share a queue with it.
 
 ## References & Further Reading
 
 1. FIRST.org, CVSS v4.0 Specification. [https://www.first.org/cvss/v4.0/](https://www.first.org/cvss/v4.0/)
-	The current scoring standard, including the Threat metric group added specifically to address exploit-likelihood criticism.
-2. FIRST.org, Exploit Prediction Scoring System (EPSS). [https://www.first.org/epss/](https://www.first.org/epss/)
-	The official EPSS program page, data feeds, and model documentation.
-3. Jacobs, Romanosky, Edwards, Roytman, Adjeril, "Exploit Prediction Scoring System (EPSS)". [https://arxiv.org/abs/1908.04856](https://arxiv.org/abs/1908.04856)
-	The original research paper behind EPSS, from the team that built it.
-4. VulnCheck, "State of Exploitation: A Peek into the Last Decade of Vulnerability Exploitation". [https://www.vulncheck.com/blog/state-of-exploitation-a-decade](https://www.vulncheck.com/blog/state-of-exploitation-a-decade)
-	Recent data corroborating the roughly 5-6% exploited-in-the-wild figure cited in this post.
-5. CISA, Known Exploited Vulnerabilities Catalog. [https://www.cisa.gov/known-exploited-vulnerabilities-catalog](https://www.cisa.gov/known-exploited-vulnerabilities-catalog)
-	The authoritative, continuously updated list of confirmed-exploited CVEs.
-6. CISA, BOD 26-04: Prioritizing Security Updates Based on Risk. [https://www.cisa.gov/news-events/directives/bod-26-04-prioritizing-security-updates-based-risk](https://www.cisa.gov/news-events/directives/bod-26-04-prioritizing-security-updates-based-risk)
-	The current federal directive governing KEV remediation deadlines, superseding the earlier BOD 22-01.
+	The current scoring standard, including the Threat metric group and the CVSS-B/BT/BE/BTE nomenclature.
+2. FIRST.org, CVSS v4.0 User Guide. [https://www.first.org/cvss/v4.0/user-guide](https://www.first.org/cvss/v4.0/user-guide)
+	Section 2.2 contains the "should not be used alone to assess risk" language quoted above.
+3. FIRST.org, Exploit Prediction Scoring System (EPSS). [https://www.first.org/epss/](https://www.first.org/epss/)
+	The official EPSS program page and entry point to the documentation below.
+4. FIRST.org, "How EPSS Works". [https://www.first.org/epss/how-it-works](https://www.first.org/epss/how-it-works)
+	Model architecture, the five feature categories, the coverage/effort/efficiency definitions, and the stated limitations.
+5. FIRST.org, "Using EPSS". [https://www.first.org/epss/using-epss](https://www.first.org/epss/using-epss)
+	Threshold selection, the CVSS-to-EPSS effort translation, the presence/reachability/consequence framework, and the catalogue of misuses including score laundering.
+6. FIRST.org, EPSS FAQ. [https://www.first.org/epss/faq](https://www.first.org/epss/faq)
+	Source of the "empirically uncorrelated" finding and the explicit warning against multiplying EPSS by CVSS.
+7. FIRST.org, "Probability, Percentiles, and Binning". [https://www.first.org/epss/articles/prob_percentile_bins](https://www.first.org/epss/articles/prob_percentile_bins)
+	Romanosky and Jacobs on why EPSS publishes both numbers and ships no severity labels. Written in 2022, so its specific percentile figures are dated.
+8. FIRST.org, EPSS Data and Statistics. [https://www.first.org/epss/data](https://www.first.org/epss/data)
+	Bulk download location and the version history with publication dates.
+9. Jacobs, Romanosky, Suciu, Edwards, Sarabi, "Enhancing Vulnerability Prioritization: Data-Driven Exploit Predictions with Community-Driven Insights" (2023). [https://arxiv.org/abs/2302.14172](https://arxiv.org/abs/2302.14172)
+	The EPSS v3 paper. Sections V-A through V-E are the source of every coverage, efficiency, effort and PR-AUC figure in this post.
+10. Jacobs, Romanosky, Edwards, Roytman, Adjerid, "Exploit Prediction Scoring System (EPSS)" (2019). [https://arxiv.org/abs/1908.04856](https://arxiv.org/abs/1908.04856)
+	The original EPSS paper, for the model's lineage.
+11. CISA, Known Exploited Vulnerabilities Catalog. [https://www.cisa.gov/known-exploited-vulnerabilities-catalog](https://www.cisa.gov/known-exploited-vulnerabilities-catalog)
+	The catalog itself, plus the four inclusion criteria.
+12. CISA, BOD 26-04: Prioritizing Security Updates Based on Risk. [https://www.cisa.gov/news-events/directives/bod-26-04-prioritizing-security-updates-based-risk](https://www.cisa.gov/news-events/directives/bod-26-04-prioritizing-security-updates-based-risk)
+	The directive, issued 10 June 2026, superseding BOD 19-02 and BOD 22-01. Table 1 is published only as an image.
+13. CISA, BOD 26-04 Implementation Guidance. [https://www.cisa.gov/news-events/directives/bod-26-04-implementation-guidance-prioritizing-security-updates-based-risk](https://www.cisa.gov/news-events/directives/bod-26-04-implementation-guidance-prioritizing-security-updates-based-risk)
+	The decision-point heuristics, the missing-data defaults, the six-step forensic triage guidance, and the line about CVSS no longer being required.
+14. CISA, Vulnrichment. [https://github.com/cisagov/vulnrichment](https://github.com/cisagov/vulnrichment)
+	The free SSVC enrichment feed supplying Automatable and Technical Impact per CVE ID.
+15. Carnegie Mellon SEI / CERT-CC, Stakeholder-Specific Vulnerability Categorization. [https://github.com/CERTCC/SSVC](https://github.com/CERTCC/SSVC)
+	The decision-tree methodology BOD 26-04 is built on, including the CISA-Coordinator decision tree.
+16. Cyentia Institute and Kenna Security, Prioritization to Prediction series. [https://www.cyentia.com/prioritization-to-prediction/](https://www.cyentia.com/prioritization-to-prediction/)
+	Source of the remediation-capacity figures, including the 15.5% median monthly remediation rate.

@@ -1,0 +1,692 @@
+---
+title: "The Key That Outlived Its Certificate: CVE-2026-150192"
+description: "wolfSSL_clear() lets an application reuse a WOLFSSL object for the next handshake. It resets the ephemeral key flags, the peer certificate flags and the authentication verdict, but it leaves the public key from the previous peer certificate sitting in its slot. Because the TLS code treats 'a key of this type is present' as proof that the key came from the certificate in front of it, the next handshake can authenticate a peer that does not hold the private key for the certificate it just presented. The mechanism, the exact preconditions, the fix, and what to grep for."
+date: "2026-12-20"
+author: "Mohamed Habib Jaouadi"
+tags: ["vulnerability-research", "tls", "wolfssl", "cryptography", "authentication-bypass", "embedded", "code-review", "patch-management"]
+banner: "/banners/posts/wolfssl-clear-peer-key.jpg"
+bannerAlt: "A grey wolf with pale eyes staring directly at the camera against a dark background"
+visibility: "public"
+---
+
+> **Status note:** CVE-2026-150192 was published by wolfSSL on 19 December 2026 and fixed in wolfSSL 5.9.6, released 18 December. Everything below is drawn from the CVE record, the upstream pull request, the 5.9.6 release notes and the 5.9.4 source. As of **20 December 2026** there is no NVD entry, no public exploit, and no CISA KEV listing. Its EPSS score is 0.265%, in the 19th percentile. None of that is a reason to ignore it, and the last section explains why the number that matters here is not a score at all.
+
+A TLS peer proves who it is with two separate facts. First, a chain of signatures from a trusted certificate authority says this name goes with this public key. Second, a signature made during the handshake says the peer holds the private key for that public key. Neither is worth anything alone. The first without the second is just a copy of a public document, and anyone can copy a certificate. The whole edifice rests on the two being checked against **the same key**.
+
+CVE-2026-150192 is a bug in the plumbing that keeps those two checks pointing at the same key. `wolfSSL_clear()` is the function an application calls when it wants to reuse a connection object for another handshake. It carefully resets the authentication verdict, the peer certificate flags and the ephemeral key agreement state. It does not clear the slot holding the public key taken from the **previous** peer's certificate. The next handshake validates a new chain, and then verifies the handshake signature against whatever key is still sitting in the slot the attacker chose.
+
+The result is that a peer can present a certificate it does not hold the key for, and be authenticated. wolfSSL rates it High, CVSS 4.0 base score 8.3, CWE-347, improper verification of cryptographic signature.
+
+<div style={{ display: "flex", flexDirection: "column", alignItems: "center", margin: "2.5rem 0" }}>
+  <svg viewBox="0 0 640 290" style={{ width: "100%", maxWidth: "620px" }} role="img" aria-label="TLS peer authentication rests on two independent checks. Check one is chain validation: a trusted certificate authority vouches that this name holds this public key, and that check is unaffected by this bug. Check two is proof of possession: the peer signs the handshake with the private key for the key in that certificate, and that is the check this bug bypasses. Both feed the peerAuthGood verdict.">
+    <text x="320" y="18" textAnchor="middle" fill="currentColor" fontSize="10.5" opacity="0.65">the peer sends a certificate chain, and then a signature</text>
+
+    <rect x="24" y="36" width="272" height="118" rx="5" fill="#10b981" fillOpacity="0.05" stroke="#10b981" strokeOpacity="0.45" />
+    <text x="40" y="58" fill="currentColor" fontSize="11.5" fontWeight="bold">Check 1: the chain</text>
+    <text x="40" y="78" fill="currentColor" fontSize="9.5" opacity="0.7">a trusted CA vouches that this name</text>
+    <text x="40" y="92" fill="currentColor" fontSize="9.5" opacity="0.7">goes with this public key, and the</text>
+    <text x="40" y="106" fill="currentColor" fontSize="9.5" opacity="0.7">name matches what we asked for</text>
+    <rect x="40" y="118" width="160" height="22" rx="11" fill="#10b981" fillOpacity="0.12" stroke="#10b981" strokeOpacity="0.4" />
+    <text x="120" y="133" textAnchor="middle" fill="currentColor" fontSize="9.5">passes, as it should</text>
+
+    <rect x="344" y="36" width="272" height="118" rx="5" fill="#ef4444" fillOpacity="0.06" stroke="#ef4444" strokeOpacity="0.5" />
+    <text x="360" y="58" fill="currentColor" fontSize="11.5" fontWeight="bold">Check 2: proof of possession</text>
+    <text x="360" y="78" fill="currentColor" fontSize="9.5" opacity="0.7">the peer signs the handshake with</text>
+    <text x="360" y="92" fill="currentColor" fontSize="9.5" opacity="0.7">the private key belonging to the key</text>
+    <text x="360" y="106" fill="currentColor" fontSize="9.5" opacity="0.7">in the certificate it just presented</text>
+    <rect x="360" y="118" width="196" height="22" rx="11" fill="#ef4444" fillOpacity="0.14" stroke="#ef4444" strokeOpacity="0.5" />
+    <text x="458" y="133" textAnchor="middle" fill="currentColor" fontSize="9.5">verified against the wrong key</text>
+
+    <line x1="160" y1="154" x2="160" y2="186" stroke="currentColor" strokeWidth="1" opacity="0.3" />
+    <line x1="480" y1="154" x2="480" y2="186" stroke="currentColor" strokeWidth="1" opacity="0.3" />
+    <line x1="160" y1="186" x2="480" y2="186" stroke="currentColor" strokeWidth="1" opacity="0.3" />
+    <line x1="320" y1="186" x2="320" y2="206" stroke="currentColor" strokeWidth="1" opacity="0.3" />
+    <polygon points="316,206 324,206 320,214" fill="currentColor" opacity="0.3" />
+
+    <rect x="180" y="214" width="280" height="36" rx="5" fill="currentColor" fillOpacity="0.04" stroke="currentColor" strokeOpacity="0.3" />
+    <text x="320" y="236" textAnchor="middle" fill="currentColor" fontSize="11" fontFamily="monospace">ssl-&gt;options.peerAuthGood = 1</text>
+  </svg>
+  <p style={{ fontSize: "0.85rem", opacity: 0.7, marginTop: "0.75rem" }}>The two checks are independent, and both still run. The bug does not weaken either one. It breaks the assumption that they are looking at the same key.</p>
+</div>
+
+**TL;DR:** if your code calls `wolfSSL_clear()` (or `SSL_clear()` through the OpenSSL compatibility layer) to reuse a `WOLFSSL` object, and it verifies peer certificates, upgrade to 5.9.6 or stop reusing objects. If it does not, this CVE does not apply to you at all, whatever your scanner says. There is no middle ground and no configuration knob: the entire question is whether a particular function appears in your source tree.
+
+## The shape of a handshake, briefly
+
+If the TLS message flow is not already in your head, this is the part worth loading before the rest. Everything in this post happens inside two messages.
+
+<div style={{ display: "flex", flexDirection: "column", alignItems: "center", margin: "2.5rem 0" }}>
+  <svg viewBox="0 0 640 335" style={{ width: "100%", maxWidth: "620px" }} role="img" aria-label="A TLS 1.3 handshake between a client and a server. The client sends ClientHello. The server replies with ServerHello and EncryptedExtensions, then Certificate, whose leaf public key is decoded into a per algorithm slot on the connection object, then CertificateVerify, a signature over the handshake transcript made with the private key for that certificate. The Certificate message feeds check one, chain validation. The CertificateVerify message feeds check two, proof of possession. Finished messages complete the handshake. In TLS 1.2 the same two jobs are split across Certificate and ServerKeyExchange.">
+    <text x="120" y="16" textAnchor="middle" fill="currentColor" fontSize="10.5" fontWeight="bold">client</text>
+    <text x="520" y="16" textAnchor="middle" fill="currentColor" fontSize="10.5" fontWeight="bold">server</text>
+    <line x1="120" y1="24" x2="120" y2="300" stroke="currentColor" strokeWidth="1" opacity="0.22" />
+    <line x1="520" y1="24" x2="520" y2="300" stroke="currentColor" strokeWidth="1" opacity="0.22" />
+
+    <text x="320" y="44" textAnchor="middle" fill="currentColor" fontSize="9.5" opacity="0.75">ClientHello</text>
+    <line x1="124" y1="52" x2="512" y2="52" stroke="currentColor" strokeWidth="1" opacity="0.45" />
+    <polygon points="512,48 512,56 520,52" fill="currentColor" opacity="0.45" />
+
+    <text x="320" y="76" textAnchor="middle" fill="currentColor" fontSize="9.5" opacity="0.75">ServerHello, EncryptedExtensions</text>
+    <line x1="516" y1="84" x2="128" y2="84" stroke="currentColor" strokeWidth="1" opacity="0.45" />
+    <polygon points="128,80 128,88 120,84" fill="currentColor" opacity="0.45" />
+
+    <text x="320" y="110" textAnchor="middle" fill="#0ea5e9" fontSize="10.5" fontWeight="bold">Certificate</text>
+    <line x1="516" y1="118" x2="128" y2="118" stroke="#0ea5e9" strokeWidth="1.2" opacity="0.7" />
+    <polygon points="128,114 128,122 120,118" fill="#0ea5e9" opacity="0.7" />
+    <rect x="148" y="126" width="344" height="24" rx="3" fill="#0ea5e9" fillOpacity="0.08" stroke="#0ea5e9" strokeOpacity="0.35" />
+    <text x="320" y="142" textAnchor="middle" fill="currentColor" fontSize="9">the leaf public key is decoded into a per algorithm slot</text>
+    <text x="8" y="116" fill="#10b981" fontSize="9" fontWeight="bold">check 1</text>
+    <text x="8" y="128" fill="currentColor" fontSize="8.5" opacity="0.6">the chain</text>
+
+    <text x="320" y="178" textAnchor="middle" fill="#f59e0b" fontSize="10.5" fontWeight="bold">CertificateVerify</text>
+    <line x1="516" y1="186" x2="128" y2="186" stroke="#f59e0b" strokeWidth="1.2" opacity="0.75" />
+    <polygon points="128,182 128,190 120,186" fill="#f59e0b" opacity="0.75" />
+    <rect x="148" y="194" width="344" height="24" rx="3" fill="#f59e0b" fillOpacity="0.08" stroke="#f59e0b" strokeOpacity="0.35" />
+    <text x="320" y="210" textAnchor="middle" fill="currentColor" fontSize="9">a signature over everything said so far, and the peer names the algorithm</text>
+    <text x="8" y="184" fill="#ef4444" fontSize="9" fontWeight="bold">check 2</text>
+    <text x="8" y="196" fill="currentColor" fontSize="8.5" opacity="0.6">possession</text>
+
+    <text x="320" y="240" textAnchor="middle" fill="currentColor" fontSize="9.5" opacity="0.75">Finished</text>
+    <line x1="516" y1="248" x2="128" y2="248" stroke="currentColor" strokeWidth="1" opacity="0.45" />
+    <polygon points="128,244 128,252 120,248" fill="currentColor" opacity="0.45" />
+
+    <text x="320" y="272" textAnchor="middle" fill="currentColor" fontSize="9.5" opacity="0.75">Finished</text>
+    <line x1="124" y1="280" x2="512" y2="280" stroke="currentColor" strokeWidth="1" opacity="0.45" />
+    <polygon points="512,276 512,284 520,280" fill="currentColor" opacity="0.45" />
+
+    <text x="320" y="320" textAnchor="middle" fill="currentColor" fontSize="9" opacity="0.6">TLS 1.2 splits the same two jobs across Certificate and ServerKeyExchange</text>
+  </svg>
+  <p style={{ fontSize: "0.85rem", opacity: 0.7, marginTop: "0.75rem" }}>Two messages, two jobs. One carries the identity claim, the other proves the claimant holds the key. Swap the direction of the arrows and you have client certificate authentication.</p>
+</div>
+
+Three facts from that picture carry the rest of the post. The public key out of the `Certificate` message has to be **stored** somewhere while the handshake continues, so it is available when `CertificateVerify` arrives. The peer, not the verifier, says which **signature algorithm** the proof uses. And nothing in the protocol re-states the link between the two messages, because the implementation is supposed to be holding one key, from one certificate, for one handshake.
+
+## Part 1: The object that gets reused
+
+A `WOLFSSL` object is one TLS connection's worth of state. Keys, buffers, negotiated parameters, the handshake state machine, the peer's certificate chain and the keys taken out of it. The ordinary lifecycle is `wolfSSL_new()` at the start and `wolfSSL_free()` at the end, one object per connection.
+
+`wolfSSL_clear()` exists for code that does not want to pay for that. It resets an existing object so the same allocation can carry the next handshake:
+
+```c
+/* called if user attempts to reuse WOLFSSL object for a new session.
+ * For example wolfSSL_clear() is called then wolfSSL_connect or accept */
+int ReinitSSL(WOLFSSL* ssl, WOLFSSL_CTX* ctx, int writeDup)
+```
+
+That comment, from `src/internal.c`, is the library telling you the pattern is supported and expected. The OpenSSL compatibility layer exposes it under the name most people know:
+
+```c
+#define SSL_clear                       wolfSSL_clear
+```
+
+Why would you reuse an object? In the environments wolfSSL is built for, the reasons are good ones. A device with a static memory pool and no heap cannot allocate per connection. A controller handling a stream of short-lived sessions does not want the allocation churn. Code ported from OpenSSL may have been written around `SSL_clear()` years ago and carried the pattern across. None of this is exotic or wrong, and the library documents it as a supported path, which is exactly why a bug in it matters.
+
+The honest caveat: there is no public survey of how many deployed applications take this path. It is a question about your source tree, not about the ecosystem, and the audit is a grep. There is one named data point, and it arrives from an unexpected direction. The same 5.9.6 release fixes [CVE-2026-154343](https://www.wolfssl.com/docs/security-vulnerabilities/), reported separately by ByteRay Ltd, which is a different incomplete reset in the same function: session ticket resumption state surviving `wolfSSL_clear()` on a server, so that a client which keeps sending ClientHello messages is eventually let in on an object whose resuming flag is still set. The vendor's note on that one says plainly that **Zephyr TLS sockets are believed to be affected**, which tells you the reuse pattern is not hypothetical. It is in at least one widely deployed embedded stack.
+
+### The slots
+
+To check a peer's handshake signature, wolfSSL has to keep the public key it pulled out of the peer's certificate. It stores it in a per algorithm slot on the connection object, with a companion flag saying whether the slot is populated:
+
+| Slot | Present flag | Holds |
+|---|---|---|
+| `peerRsaKey` | `peerRsaKeyPresent` | RSA public key from the peer certificate |
+| `peerEccDsaKey` | `peerEccDsaKeyPresent` | ECDSA or SM2 public key |
+| `peerEd25519Key` | `peerEd25519KeyPresent` | Ed25519 public key |
+| `peerEd448Key` | `peerEd448KeyPresent` | Ed448 public key |
+| `peerFalconKey` | `peerFalconKeyPresent` | Falcon public key |
+| `peerMlDsaKey` | `peerMlDsaKeyPresent` | ML-DSA public key |
+| `peerSlhDsaKey` | `peerSlhDsaKeyPresent` | SLH-DSA public key |
+
+Those are the **certificate** keys, the long lived identity keys. They are a different population from the **ephemeral** keys used for key agreement, which live in their own slots: `peerEccKey`, `peerX25519Key`, `peerX448Key`. The distinction is the whole story of this bug, because `wolfSSL_clear()` knows about one group and not the other.
+
+## Part 2: What clear() clears
+
+Here is `wolfSSL_clear()` in 5.9.4, in the relevant parts. It resets the authentication verdict:
+
+```c
+ssl->options.processReply = 0; /* doProcessInit */
+ssl->options.havePeerVerify = 0;
+ssl->options.havePeerCert = 0;
+ssl->options.peerAuthGood = 0;
+```
+
+It resets the ephemeral key agreement slots, with a comment explaining exactly why that matters:
+
+```c
+#if defined(HAVE_ECC) || defined(HAVE_ED25519) || \
+    defined(HAVE_CURVE25519) || defined(HAVE_ED448) || \
+    defined(HAVE_CURVE448)
+    /* The peer's ephemeral key is now kept past the handshake for
+     * wolfSSL_get_peer_tmp_key(). A next handshake that negotiates no
+     * (EC)DH would otherwise report the previous connection's key. */
+    ssl->ecdhCurveOID = ssl->ctx->ecdhCurveOID;
+    ssl->peerEccKeyPresent = 0;
+#endif
+#ifdef HAVE_CURVE25519
+    ssl->peerX25519KeyPresent = 0;
+#endif
+#ifdef HAVE_CURVE448
+    ssl->peerX448KeyPresent = 0;
+#endif
+```
+
+Read that comment again. Someone thought carefully about state surviving into the next handshake and reported the previous connection's data as this connection's. They thought about it for the ephemeral slots. The certificate slots sit directly beside them in the same structure, hold the same category of thing, and are not mentioned.
+
+Nothing else on the reuse path picks up the slack. `ReinitSSL()`, which runs when `wolfSSL_connect()` or `wolfSSL_accept()` is called on a cleared object, reallocates the arrays and the RNG and touches nothing else relevant. So after a clear:
+
+<div style={{ display: "flex", flexDirection: "column", alignItems: "center", margin: "2.5rem 0" }}>
+  <svg viewBox="0 0 640 260" style={{ width: "100%", maxWidth: "620px" }} role="img" aria-label="A table of connection state across three phases. In the first failed handshake the peerRsaKey slot holds the attacker key, the peerEccDsaKey slot is empty, the ephemeral peerEccKey is set, havePeerCert is one and peerAuthGood is zero. wolfSSL_clear leaves peerRsaKey untouched, leaves peerEccDsaKey untouched, clears the ephemeral key, clears havePeerCert and clears peerAuthGood. In the second handshake peerRsaKey still holds the attacker key, peerEccDsaKey now holds the victim key, a fresh ephemeral key is negotiated, havePeerCert is one again and peerAuthGood becomes one although the peer holds no key for the certificate it presented.">
+    <text x="178" y="26" textAnchor="middle" fill="currentColor" fontSize="10" fontWeight="bold" opacity="0.8">handshake 1, abandoned</text>
+    <text x="356" y="26" textAnchor="middle" fill="#5eead4" fontSize="10" fontWeight="bold" fontFamily="monospace">wolfSSL_clear()</text>
+    <text x="534" y="26" textAnchor="middle" fill="currentColor" fontSize="10" fontWeight="bold" opacity="0.8">handshake 2</text>
+    <line x1="14" y1="34" x2="626" y2="34" stroke="currentColor" strokeWidth="1" opacity="0.25" />
+
+    <text x="104" y="56" textAnchor="end" fill="currentColor" fontSize="9.5" fontFamily="monospace">peerRsaKey</text>
+    <rect x="112" y="42" width="132" height="22" rx="3" fill="#ef4444" fillOpacity="0.12" stroke="#ef4444" strokeOpacity="0.4" />
+    <text x="178" y="57" textAnchor="middle" fill="currentColor" fontSize="9">attacker key</text>
+    <rect x="290" y="42" width="132" height="22" rx="3" fill="#ef4444" fillOpacity="0.12" stroke="#ef4444" strokeOpacity="0.4" />
+    <text x="356" y="57" textAnchor="middle" fill="currentColor" fontSize="9">untouched</text>
+    <rect x="468" y="42" width="132" height="22" rx="3" fill="#ef4444" fillOpacity="0.2" stroke="#ef4444" strokeOpacity="0.65" />
+    <text x="534" y="57" textAnchor="middle" fill="currentColor" fontSize="9" fontWeight="bold">attacker key</text>
+
+    <text x="104" y="86" textAnchor="end" fill="currentColor" fontSize="9.5" fontFamily="monospace">peerEccDsaKey</text>
+    <rect x="112" y="72" width="132" height="22" rx="3" fill="currentColor" fillOpacity="0.03" stroke="currentColor" strokeOpacity="0.2" />
+    <text x="178" y="87" textAnchor="middle" fill="currentColor" fontSize="9" opacity="0.6">empty</text>
+    <rect x="290" y="72" width="132" height="22" rx="3" fill="currentColor" fillOpacity="0.03" stroke="currentColor" strokeOpacity="0.2" />
+    <text x="356" y="87" textAnchor="middle" fill="currentColor" fontSize="9" opacity="0.6">untouched</text>
+    <rect x="468" y="72" width="132" height="22" rx="3" fill="#0ea5e9" fillOpacity="0.14" stroke="#0ea5e9" strokeOpacity="0.5" />
+    <text x="534" y="87" textAnchor="middle" fill="currentColor" fontSize="9">victim key</text>
+
+    <text x="104" y="116" textAnchor="end" fill="currentColor" fontSize="9.5" fontFamily="monospace">peerEccKey</text>
+    <rect x="112" y="102" width="132" height="22" rx="3" fill="currentColor" fillOpacity="0.03" stroke="currentColor" strokeOpacity="0.2" />
+    <text x="178" y="117" textAnchor="middle" fill="currentColor" fontSize="9" opacity="0.6">set</text>
+    <rect x="290" y="102" width="132" height="22" rx="3" fill="#10b981" fillOpacity="0.12" stroke="#10b981" strokeOpacity="0.45" />
+    <text x="356" y="117" textAnchor="middle" fill="currentColor" fontSize="9">cleared</text>
+    <rect x="468" y="102" width="132" height="22" rx="3" fill="currentColor" fillOpacity="0.03" stroke="currentColor" strokeOpacity="0.2" />
+    <text x="534" y="117" textAnchor="middle" fill="currentColor" fontSize="9" opacity="0.6">fresh</text>
+
+    <text x="104" y="146" textAnchor="end" fill="currentColor" fontSize="9.5" fontFamily="monospace">havePeerCert</text>
+    <rect x="112" y="132" width="132" height="22" rx="3" fill="currentColor" fillOpacity="0.03" stroke="currentColor" strokeOpacity="0.2" />
+    <text x="178" y="147" textAnchor="middle" fill="currentColor" fontSize="9" opacity="0.6">1</text>
+    <rect x="290" y="132" width="132" height="22" rx="3" fill="#10b981" fillOpacity="0.12" stroke="#10b981" strokeOpacity="0.45" />
+    <text x="356" y="147" textAnchor="middle" fill="currentColor" fontSize="9">cleared</text>
+    <rect x="468" y="132" width="132" height="22" rx="3" fill="currentColor" fillOpacity="0.03" stroke="currentColor" strokeOpacity="0.2" />
+    <text x="534" y="147" textAnchor="middle" fill="currentColor" fontSize="9" opacity="0.6">1</text>
+
+    <text x="104" y="176" textAnchor="end" fill="currentColor" fontSize="9.5" fontFamily="monospace">peerAuthGood</text>
+    <rect x="112" y="162" width="132" height="22" rx="3" fill="currentColor" fillOpacity="0.03" stroke="currentColor" strokeOpacity="0.2" />
+    <text x="178" y="177" textAnchor="middle" fill="currentColor" fontSize="9" opacity="0.6">0</text>
+    <rect x="290" y="162" width="132" height="22" rx="3" fill="#10b981" fillOpacity="0.12" stroke="#10b981" strokeOpacity="0.45" />
+    <text x="356" y="177" textAnchor="middle" fill="currentColor" fontSize="9">cleared</text>
+    <rect x="468" y="162" width="132" height="22" rx="3" fill="#ef4444" fillOpacity="0.2" stroke="#ef4444" strokeOpacity="0.65" />
+    <text x="534" y="177" textAnchor="middle" fill="currentColor" fontSize="9" fontWeight="bold">1</text>
+
+    <line x1="14" y1="196" x2="626" y2="196" stroke="currentColor" strokeWidth="1" opacity="0.18" />
+    <text x="320" y="218" textAnchor="middle" fill="currentColor" fontSize="9.5" opacity="0.7">every reset in the middle column is correct, and the two that are missing are the whole vulnerability</text>
+  </svg>
+  <p style={{ fontSize: "0.85rem", opacity: 0.7, marginTop: "0.75rem" }}>The second handshake re-runs authentication honestly from a cleared verdict. It just does it with one slot pre-loaded from the handshake before it.</p>
+</div>
+
+## Part 3: Why a stale slot is an authentication bypass
+
+A leftover public key is not obviously dangerous. It is public. Nothing secret leaks. To turn it into an authentication bypass you need the verifying code to pick it up, and the reason it does is a single design decision that is sound right up until the slots can be stale.
+
+This is the TLS 1.3 `CertificateVerify` handler in `src/tls13.c`, trimmed to the shape:
+
+```c
+/* Check for public key of required type. */
+/* Assume invalid unless signature algo matches the key provided */
+validSigAlgo = 0;
+#ifdef HAVE_ED25519
+    if (ssl->options.peerSigAlgo == ed25519_sa_algo) {
+        validSigAlgo = (ssl->peerEd25519Key != NULL) &&
+                                             ssl->peerEd25519KeyPresent;
+    }
+#endif
+#ifdef HAVE_ECC
+    if (ssl->options.peerSigAlgo == ecc_dsa_sa_algo) {
+        validSigAlgo = (ssl->peerEccDsaKey != NULL) &&
+                                              ssl->peerEccDsaKeyPresent;
+    }
+#endif
+#ifndef NO_RSA
+    if (ssl->options.peerSigAlgo == rsa_pss_sa_algo) {
+        validSigAlgo = (ssl->peerRsaKey != NULL) &&
+                                                 ssl->peerRsaKeyPresent;
+    }
+#endif
+if (!validSigAlgo) {
+    WOLFSSL_MSG("Sig algo doesn't correspond to certificate");
+    ERROR_OUT(SIG_VERIFY_E, exit_dcv);
+}
+```
+
+The error message states the intent precisely: the signature algorithm must correspond to the certificate. The implementation tests something subtly different. It tests whether a key of that algorithm is **present in a slot**. Those two are the same statement only while this invariant holds:
+
+> every populated certificate key slot was populated from the certificate in the handshake now running
+
+That invariant is what `wolfSSL_clear()` breaks. And note which side chooses the algorithm. `ssl->options.peerSigAlgo` is decoded straight out of the `CertificateVerify` message the peer sent. The peer picks which slot gets consulted.
+
+Two more pieces complete the picture.
+
+**The slot is chosen by key type, so a different type leaves the old one alone.** When a new certificate arrives, `ProcessPeerCertDecodeKey()` switches on the key OID of the certificate it is decoding and replaces only that one slot:
+
+```c
+switch (args->dCert->keyOID) {
+#ifndef NO_RSA
+    case RSAPSSk:
+    case RSAk:
+    {
+        if (ssl->peerRsaKey == NULL) {
+            keyRet = AllocKey(ssl, DYNAMIC_TYPE_RSA,
+                                (void**)&ssl->peerRsaKey);
+        } else if (ssl->peerRsaKeyPresent) {
+            keyRet = ReuseKey(ssl, DYNAMIC_TYPE_RSA, ssl->peerRsaKey);
+            ssl->peerRsaKeyPresent = 0;
+        }
+        /* ... decode into ssl->peerRsaKey, then ... */
+        ssl->peerRsaKeyPresent = 1;
+```
+
+An RSA certificate overwrites `peerRsaKey`. It does not touch `peerEccDsaKey`, and an ECDSA certificate does not touch `peerRsaKey`. So the stale key survives precisely when the two handshakes use **different key types**, which the attacker gets to choose.
+
+**TLS 1.2 has the same shape in a different function.** In `DoServerKeyExchange()`, the signature over the key exchange parameters is verified with a slot picked the same way:
+
+```c
+switch (ssl->options.peerSigAlgo)
+{
+    case rsa_sa_algo:
+    {
+        if (ssl->peerRsaKey == NULL || !ssl->peerRsaKeyPresent) {
+            ERROR_OUT(NO_PEER_KEY, exit_dske);
+        }
+        break;
+    }
+    case ecc_dsa_sa_algo:
+    {
+        if (!ssl->peerEccDsaKeyPresent) {
+            ERROR_OUT(NO_PEER_KEY, exit_dske);
+        }
+```
+
+Same gate, same assumption, same consequence. wolfSSL states that the TLS 1.2 form of this issue has been present since version 4.6.0.
+
+<div style={{ display: "flex", flexDirection: "column", alignItems: "center", margin: "2.5rem 0" }}>
+  <svg viewBox="0 0 640 300" style={{ width: "100%", maxWidth: "620px" }} role="img" aria-label="The verification gate. The peer's CertificateVerify message carries the signature algorithm, which selects which key slot is consulted. The gate asks only whether a key of that type is present, not whether it came from the certificate in this handshake, so the signature is verified against the stale attacker key and authentication succeeds.">
+    <rect x="150" y="14" width="340" height="32" rx="4" fill="currentColor" fillOpacity="0.04" stroke="currentColor" strokeOpacity="0.28" />
+    <text x="320" y="34" textAnchor="middle" fill="currentColor" fontSize="10.5">CertificateVerify arrives from the peer</text>
+    <line x1="320" y1="46" x2="320" y2="60" stroke="currentColor" strokeWidth="1" opacity="0.3" />
+    <polygon points="316,60 324,60 320,68" fill="currentColor" opacity="0.3" />
+
+    <rect x="150" y="68" width="340" height="32" rx="4" fill="#f59e0b" fillOpacity="0.08" stroke="#f59e0b" strokeOpacity="0.5" />
+    <text x="320" y="88" textAnchor="middle" fill="currentColor" fontSize="10" fontFamily="monospace">peerSigAlgo = rsa_pss_sa_algo</text>
+    <text x="500" y="88" fill="#f59e0b" fontSize="9">the peer chooses this</text>
+    <line x1="320" y1="100" x2="320" y2="114" stroke="currentColor" strokeWidth="1" opacity="0.3" />
+    <polygon points="316,114 324,114 320,122" fill="currentColor" opacity="0.3" />
+
+    <rect x="150" y="122" width="340" height="46" rx="4" fill="#ef4444" fillOpacity="0.07" stroke="#ef4444" strokeOpacity="0.5" />
+    <text x="320" y="140" textAnchor="middle" fill="currentColor" fontSize="10" fontFamily="monospace">validSigAlgo = peerRsaKeyPresent</text>
+    <text x="320" y="158" textAnchor="middle" fill="currentColor" fontSize="9" opacity="0.7">a key of that type is in the slot, so the gate opens</text>
+    <line x1="320" y1="168" x2="320" y2="182" stroke="currentColor" strokeWidth="1" opacity="0.3" />
+    <polygon points="316,182 324,182 320,190" fill="currentColor" opacity="0.3" />
+
+    <rect x="150" y="190" width="340" height="32" rx="4" fill="currentColor" fillOpacity="0.04" stroke="currentColor" strokeOpacity="0.28" />
+    <text x="320" y="210" textAnchor="middle" fill="currentColor" fontSize="10" fontFamily="monospace">verify signature against ssl-&gt;peerRsaKey</text>
+
+    <line x1="26" y1="138" x2="144" y2="138" stroke="currentColor" strokeWidth="1" strokeDasharray="3 2" opacity="0.3" />
+    <text x="26" y="124" fill="currentColor" fontSize="9" opacity="0.75">what it proves:</text>
+    <text x="26" y="152" fill="currentColor" fontSize="8.5" opacity="0.55">a key of this type</text>
+    <text x="26" y="164" fill="currentColor" fontSize="8.5" opacity="0.55">is present somewhere</text>
+
+    <text x="500" y="196" fill="currentColor" fontSize="9" opacity="0.75">what it assumed:</text>
+    <text x="500" y="208" fill="currentColor" fontSize="8.5" opacity="0.55">that this key came</text>
+    <text x="500" y="220" fill="currentColor" fontSize="8.5" opacity="0.55">from this handshake</text>
+
+    <text x="320" y="258" textAnchor="middle" fill="#ef4444" fontSize="10.5" fontWeight="bold">the certificate on the wire and the key doing the proving are now two different peers</text>
+  </svg>
+  <p style={{ fontSize: "0.85rem", opacity: 0.7, marginTop: "0.75rem" }}>A per type cache being read as proof of binding. The cache is correct, the lookup is correct, and the conclusion drawn from a hit is not.</p>
+</div>
+
+## Part 4: The attack, step by step
+
+Take a client that verifies server certificates and reuses its connection object. The attacker is in the network path, or is simply the server the client was going to talk to anyway on the first attempt.
+
+1. **Handshake 1.** The attacker answers with a certificate carrying an **RSA** key it generated itself. Self-signed is fine. wolfSSL processes the Certificate message, decodes the leaf key into `peerRsaKey`, sets `peerRsaKeyPresent = 1`, and then the handshake fails. It can fail for any reason that lands after the key is stored: a name mismatch, which is what the upstream regression test uses, or the attacker simply abandoning the connection after sending Certificate.
+2. **The application calls `wolfSSL_clear()`** and tries again on the same object, which is the entire precondition for this CVE. `peerAuthGood`, `havePeerCert` and the ephemeral slots go back to zero. `peerRsaKey` keeps the attacker's key.
+3. **Handshake 2.** The attacker presents the **real certificate chain of the server it wants to impersonate**, which is public information it can copy from the real server. The chain is genuine, so it validates against the trust store, and the name matches, so the hostname check passes. The leaf key is **ECDSA**, a different type, so `ProcessPeerCertDecodeKey()` fills `peerEccDsaKey` and leaves `peerRsaKey` exactly as it was.
+4. **CertificateVerify.** The attacker signs the transcript with its **own RSA private key** from step 1 and labels the message `rsa_pss_rsae_sha256`.
+5. **The gate opens.** `peerSigAlgo` is RSA PSS, `peerRsaKeyPresent` is 1, so `validSigAlgo` is true and the "sig algo doesn't correspond to certificate" branch is not taken. The signature verifies against the attacker's key, because the attacker made it with that key.
+6. **`peerAuthGood = 1`.** The handshake completes. The application sees a valid chain, a matching name and a verified signature, and has no way to tell that the proof of possession was performed by a different party than the one named in the certificate.
+
+<div style={{ display: "flex", flexDirection: "column", alignItems: "center", margin: "2.5rem 0" }}>
+  <svg viewBox="0 0 640 400" style={{ width: "100%", maxWidth: "620px" }} role="img" aria-label="A sequence diagram with two lifelines, the wolfSSL client on the left and the attacker on the right. In handshake one the attacker sends a self-signed RSA certificate, the client stores the RSA key and the handshake fails. The application calls wolfSSL_clear. In handshake two the attacker sends the victim's real ECDSA chain, which validates, so the client stores the victim ECDSA key while the attacker RSA key remains. The attacker then sends a CertificateVerify labelled RSA PSS and signed with its own RSA key, the client verifies it against the stale RSA slot, and authentication succeeds.">
+    <text x="118" y="18" textAnchor="middle" fill="currentColor" fontSize="10.5" fontWeight="bold">client (wolfSSL)</text>
+    <text x="512" y="18" textAnchor="middle" fill="currentColor" fontSize="10.5" fontWeight="bold">attacker</text>
+    <line x1="118" y1="28" x2="118" y2="368" stroke="currentColor" strokeWidth="1" opacity="0.22" />
+    <line x1="512" y1="28" x2="512" y2="368" stroke="currentColor" strokeWidth="1" opacity="0.22" />
+
+    <text x="24" y="48" fill="currentColor" fontSize="9" opacity="0.5">handshake 1</text>
+    <line x1="508" y1="62" x2="126" y2="62" stroke="currentColor" strokeWidth="1" opacity="0.5" />
+    <polygon points="126,58 126,66 118,62" fill="currentColor" opacity="0.5" />
+    <text x="318" y="56" textAnchor="middle" fill="currentColor" fontSize="9.5">Certificate: self-signed, RSA key the attacker holds</text>
+    <rect x="132" y="72" width="200" height="20" rx="3" fill="#ef4444" fillOpacity="0.12" stroke="#ef4444" strokeOpacity="0.4" />
+    <text x="232" y="86" textAnchor="middle" fill="currentColor" fontSize="8.5" fontFamily="monospace">peerRsaKeyPresent = 1</text>
+    <text x="350" y="86" fill="currentColor" fontSize="9" opacity="0.6">then the handshake fails</text>
+
+    <path d="M 118 108 L 158 108 L 158 128 L 126 128" fill="none" stroke="#5eead4" strokeWidth="1" opacity="0.7" />
+    <polygon points="126,124 126,132 118,128" fill="#5eead4" opacity="0.7" />
+    <text x="168" y="122" fill="#5eead4" fontSize="9.5" fontFamily="monospace">wolfSSL_clear(ssl)</text>
+    <text x="168" y="135" fill="currentColor" fontSize="8.5" opacity="0.55">the application reuses the object</text>
+
+    <text x="24" y="166" fill="currentColor" fontSize="9" opacity="0.5">handshake 2</text>
+    <line x1="508" y1="180" x2="126" y2="180" stroke="currentColor" strokeWidth="1" opacity="0.5" />
+    <polygon points="126,176 126,184 118,180" fill="currentColor" opacity="0.5" />
+    <text x="318" y="174" textAnchor="middle" fill="currentColor" fontSize="9.5">Certificate: the victim's real chain, ECDSA leaf</text>
+    <rect x="132" y="190" width="214" height="20" rx="3" fill="#0ea5e9" fillOpacity="0.12" stroke="#0ea5e9" strokeOpacity="0.4" />
+    <text x="239" y="204" textAnchor="middle" fill="currentColor" fontSize="8.5" fontFamily="monospace">peerEccDsaKeyPresent = 1</text>
+    <text x="360" y="204" fill="#10b981" fontSize="9">chain and name: valid</text>
+    <rect x="132" y="216" width="214" height="20" rx="3" fill="#ef4444" fillOpacity="0.12" stroke="#ef4444" strokeOpacity="0.4" />
+    <text x="239" y="230" textAnchor="middle" fill="currentColor" fontSize="8.5" fontFamily="monospace">peerRsaKeyPresent still 1</text>
+
+    <line x1="508" y1="266" x2="126" y2="266" stroke="currentColor" strokeWidth="1" opacity="0.5" />
+    <polygon points="126,262 126,270 118,266" fill="currentColor" opacity="0.5" />
+    <text x="318" y="252" textAnchor="middle" fill="currentColor" fontSize="9.5">CertificateVerify: labelled rsa_pss_rsae_sha256,</text>
+    <text x="318" y="263" textAnchor="middle" fill="currentColor" fontSize="9.5">signed with the attacker's own RSA key</text>
+
+    <rect x="132" y="282" width="330" height="36" rx="4" fill="#ef4444" fillOpacity="0.08" stroke="#ef4444" strokeOpacity="0.45" />
+    <text x="297" y="296" textAnchor="middle" fill="currentColor" fontSize="9">the RSA slot is present, so the gate opens and the</text>
+    <text x="297" y="310" textAnchor="middle" fill="currentColor" fontSize="9">signature verifies against the attacker's key</text>
+
+    <rect x="132" y="330" width="330" height="30" rx="4" fill="#ef4444" fillOpacity="0.16" stroke="#ef4444" strokeOpacity="0.6" />
+    <text x="297" y="350" textAnchor="middle" fill="currentColor" fontSize="10.5" fontWeight="bold">authenticated as the victim</text>
+  </svg>
+  <p style={{ fontSize: "0.85rem", opacity: 0.7, marginTop: "0.75rem" }}>Nothing in the second handshake is forged. The chain is real, the name is real, the signature is real. The only false thing is the link between them.</p>
+</div>
+
+### The same bug pointed the other way
+
+Everything above describes a client being fooled about a server. Reverse the roles and it is a server being fooled about a client, which is to say mutual TLS. A server that reuses connection objects and requires client certificates can authenticate an attacker as any client whose certificate the attacker can obtain, and client certificates are not secret either.
+
+There is a wrinkle that makes the server case worse. `FreeHandshakeResources()` normally frees the certificate key slots when a handshake completes, which is why the attack above needs handshake 1 to **fail**. But that cleanup sits behind a guard:
+
+```c
+#if defined(WOLFSSL_TLS13) && defined(WOLFSSL_POST_HANDSHAKE_AUTH)
+    if (!ssl->options.tls1_3 || ssl->options.side == WOLFSSL_CLIENT_END)
+#endif
+    {
+        /* free peerRsaKey, peerEccDsaKey, peerEd25519Key, ... */
+    }
+```
+
+For a TLS 1.3 **server** built with post-handshake authentication, the condition is false and the slots are deliberately kept, because post-handshake auth may need them later. So on that configuration the keys survive a perfectly **successful** handshake, and the attacker does not need to engineer a failure at all. One honest client connects, the object is cleared and reused, and the next client inherits a populated slot.
+
+## Part 5: The requirements, precisely
+
+This is the part worth being pedantic about, because the difference between "we are exposed" and "this does not apply" is entirely here.
+
+| Layer | Requirement | Notes |
+|---|---|---|
+| Application | Reuses a `WOLFSSL` object across handshakes via `wolfSSL_clear()` or `SSL_clear()` | The single decisive condition. No reuse, no bug |
+| Application | Verifies peer certificates | A client verifying a server, or a server requiring client certificates |
+| Build | At least two peer verifiable key types enabled | Default builds have RSA and ECC. With exactly one type the slot is always replaced |
+| Sequencing | A prior handshake on that object got far enough to decode the peer leaf key | Any failure after the Certificate message, or, on a TLS 1.3 server with post-handshake auth, any completed handshake |
+| Attacker | Can be the peer for both handshakes on that object | Malicious server, malicious client, or a position in the path |
+| Attacker | Holds a key pair of type X, and a copy of the victim's certificate chain of type Y, X not equal to Y | Both are public artifacts. No private key of the victim is needed anywhere |
+| Attacker | Type X is in the signature algorithms the victim offered | RSA PSS is in practice always offered |
+
+<div style={{ display: "flex", flexDirection: "column", alignItems: "center", margin: "2.5rem 0" }}>
+  <svg viewBox="0 0 640 390" style={{ width: "100%", maxWidth: "620px" }} role="img" aria-label="A decision flow for exposure. First question: does your source call wolfSSL_clear or SSL_clear anywhere? If no, there is no reuse and no bug. Second: does it verify peer certificates? If no, nothing decodes a peer key. Third: does the build enable two or more peer certificate key types? If no, the one slot is always replaced. Fourth: can an earlier handshake on that object leave a peer key behind? If no, FreeHandshakeResources already cleared it. If every answer is yes, you are exposed and should upgrade to 5.9.6 or stop reusing objects.">
+    <rect x="60" y="20" width="300" height="52" rx="5" fill="currentColor" fillOpacity="0.04" stroke="currentColor" strokeOpacity="0.3" />
+    <text x="76" y="42" fill="currentColor" fontSize="10">Does your source call</text>
+    <text x="76" y="58" fill="currentColor" fontSize="10" fontFamily="monospace">wolfSSL_clear() or SSL_clear()?</text>
+    <line x1="360" y1="46" x2="402" y2="46" stroke="#10b981" strokeWidth="1" opacity="0.6" />
+    <polygon points="402,42 402,50 410,46" fill="#10b981" opacity="0.6" />
+    <text x="381" y="40" textAnchor="middle" fill="#10b981" fontSize="8.5">no</text>
+    <rect x="410" y="31" width="212" height="30" rx="4" fill="#10b981" fillOpacity="0.08" stroke="#10b981" strokeOpacity="0.4" />
+    <text x="516" y="50" textAnchor="middle" fill="currentColor" fontSize="9">no reuse, so no bug. Close it</text>
+    <line x1="210" y1="72" x2="210" y2="84" stroke="currentColor" strokeWidth="1" opacity="0.35" />
+    <polygon points="206,84 214,84 210,92" fill="currentColor" opacity="0.35" />
+    <text x="220" y="86" fill="currentColor" fontSize="8.5" opacity="0.55">yes</text>
+
+    <rect x="60" y="92" width="300" height="52" rx="5" fill="currentColor" fillOpacity="0.04" stroke="currentColor" strokeOpacity="0.3" />
+    <text x="76" y="114" fill="currentColor" fontSize="10">Does it verify peer certificates,</text>
+    <text x="76" y="130" fill="currentColor" fontSize="10">as a client or under mutual TLS?</text>
+    <line x1="360" y1="118" x2="402" y2="118" stroke="#10b981" strokeWidth="1" opacity="0.6" />
+    <polygon points="402,114 402,122 410,118" fill="#10b981" opacity="0.6" />
+    <text x="381" y="112" textAnchor="middle" fill="#10b981" fontSize="8.5">no</text>
+    <rect x="410" y="103" width="212" height="30" rx="4" fill="#10b981" fillOpacity="0.08" stroke="#10b981" strokeOpacity="0.4" />
+    <text x="516" y="122" textAnchor="middle" fill="currentColor" fontSize="9">nothing ever decodes a peer key</text>
+    <line x1="210" y1="144" x2="210" y2="156" stroke="currentColor" strokeWidth="1" opacity="0.35" />
+    <polygon points="206,156 214,156 210,164" fill="currentColor" opacity="0.35" />
+    <text x="220" y="158" fill="currentColor" fontSize="8.5" opacity="0.55">yes</text>
+
+    <rect x="60" y="164" width="300" height="52" rx="5" fill="currentColor" fillOpacity="0.04" stroke="currentColor" strokeOpacity="0.3" />
+    <text x="76" y="186" fill="currentColor" fontSize="10">Does the build enable two or more</text>
+    <text x="76" y="202" fill="currentColor" fontSize="10">peer certificate key types?</text>
+    <line x1="360" y1="190" x2="402" y2="190" stroke="#10b981" strokeWidth="1" opacity="0.6" />
+    <polygon points="402,186 402,194 410,190" fill="#10b981" opacity="0.6" />
+    <text x="381" y="184" textAnchor="middle" fill="#10b981" fontSize="8.5">no</text>
+    <rect x="410" y="175" width="212" height="30" rx="4" fill="#10b981" fillOpacity="0.08" stroke="#10b981" strokeOpacity="0.4" />
+    <text x="516" y="194" textAnchor="middle" fill="currentColor" fontSize="9">the single slot is always replaced</text>
+    <line x1="210" y1="216" x2="210" y2="228" stroke="currentColor" strokeWidth="1" opacity="0.35" />
+    <polygon points="206,228 214,228 210,236" fill="currentColor" opacity="0.35" />
+    <text x="220" y="230" fill="currentColor" fontSize="8.5" opacity="0.55">yes</text>
+
+    <rect x="60" y="236" width="300" height="52" rx="5" fill="currentColor" fillOpacity="0.04" stroke="currentColor" strokeOpacity="0.3" />
+    <text x="76" y="258" fill="currentColor" fontSize="10">Can an earlier handshake on that</text>
+    <text x="76" y="274" fill="currentColor" fontSize="10">object leave a peer key behind?</text>
+    <line x1="360" y1="262" x2="402" y2="262" stroke="#10b981" strokeWidth="1" opacity="0.6" />
+    <polygon points="402,258 402,266 410,262" fill="#10b981" opacity="0.6" />
+    <text x="381" y="256" textAnchor="middle" fill="#10b981" fontSize="8.5">no</text>
+    <rect x="410" y="247" width="212" height="30" rx="4" fill="#10b981" fillOpacity="0.08" stroke="#10b981" strokeOpacity="0.4" />
+    <text x="516" y="266" textAnchor="middle" fill="currentColor" fontSize="8.5">the handshake cleanup already freed it</text>
+    <line x1="210" y1="288" x2="210" y2="302" stroke="#ef4444" strokeWidth="1" opacity="0.6" />
+    <polygon points="206,302 214,302 210,310" fill="#ef4444" opacity="0.6" />
+    <text x="220" y="304" fill="#ef4444" fontSize="8.5">yes</text>
+
+    <rect x="60" y="310" width="300" height="52" rx="5" fill="#ef4444" fillOpacity="0.1" stroke="#ef4444" strokeOpacity="0.55" />
+    <text x="210" y="332" textAnchor="middle" fill="currentColor" fontSize="10.5" fontWeight="bold">Exposed</text>
+    <text x="210" y="350" textAnchor="middle" fill="currentColor" fontSize="9">upgrade to 5.9.6, or stop reusing the object</text>
+
+    <text x="410" y="332" fill="currentColor" fontSize="8.5" opacity="0.6">the fourth question is the only one</text>
+    <text x="410" y="344" fill="currentColor" fontSize="8.5" opacity="0.6">the attacker gets a say in, and on a</text>
+    <text x="410" y="356" fill="currentColor" fontSize="8.5" opacity="0.6">TLS 1.3 server it answers itself</text>
+  </svg>
+  <p style={{ fontSize: "0.85rem", opacity: 0.7, marginTop: "0.75rem" }}>Four gates, and the first one closes the question for most codebases. Answering it takes one grep, which is why a scanner finding here should never be left at &ldquo;High, unresolved&rdquo;.</p>
+</div>
+
+And the things that are **not** required, which is the uncomfortable part: no credentials, no prior access, no user interaction, no memory corruption, no race, no timing precision, no weak cipher, no downgrade, no CA compromise, no misissued certificate.
+
+That split is exactly what the CVSS 4.0 vector encodes:
+
+```text
+CVSS:4.0/AV:N/AC:L/AT:P/PR:N/UI:N/VC:H/VI:L/VA:N/SC:N/SI:N/SA:N
+```
+
+| Metric | Value | Reading |
+|---|---|---|
+| `AV:N` | Network | Reachable across the network |
+| `AC:L` | Low | No special conditions once reachable |
+| **`AT:P`** | **Present** | **The deployment must meet a precondition the attacker does not control: the object reuse pattern** |
+| `PR:N` | None | No privileges |
+| `UI:N` | None | No user interaction |
+| `VC:H` | High | The impersonating peer reads the session |
+| `VI:L` | Low | Scored conservatively, and arguably understated for a peer that can now also write into the session |
+
+### Which of these the vendor states, and which I read out of the source
+
+Worth separating, because it changes how much weight each one carries. The advisory says three things: `wolfSSL_clear()` leaves the previous peer certificate public key in its slot, the next handshake on that object can accept a peer that does not hold the key for the certificate it presents, and this affects all previous versions but only applications that reuse the object through that function. The CVE record adds that the TLS 1.2 form dates to 4.6.0. The upstream pull request adds that a handshake which stops after Certificate can leave the key set, and that `FreeHandshakeResources()` keeps its post-handshake-auth guard.
+
+Everything else above is my reading of the 5.9.4 source rather than a vendor statement. In particular, the requirement that the two certificates carry **different key types** is a conclusion from `ProcessPeerCertDecodeKey()`, which switches on the new certificate's key OID and replaces only the matching slot, so a second certificate of the same type overwrites the stale key and the attack dies. The advisory does not mention key types at all. If you are using that condition to argue you are not exposed, verify it against your own build rather than taking it from a blog post, including this one.
+
+`AT:P` is the entire character of this CVE, and it is the metric that scanners flatten away. Attack Requirements is new in CVSS 4.0 and specifically exists to say "this is real, and it needs something about the target to be true." Here that something is one function call.
+
+### The version range understates it
+
+The CVE record lists affected versions as 5.9.2 through 5.9.4, "the current stable release and the previous stable release," and still says the fix is not in a released version, because it was written on 19 December, between the release being tagged on the 18th and its publication on GitHub on the 20th. The 5.9.6 release notes are broader and are the statement to work from:
+
+> This affects all previous versions of wolfSSL, but only applications that reuse the WOLFSSL object through `wolfSSL_clear()`.
+
+If you scope your exposure from the CVE record's version range, you will conclude that a device on 5.8.x is fine. It is not. The TLS 1.2 form goes back to 4.6.0 by the vendor's own account, and the release notes do not carve out any earlier version. In embedded fleets, where a vendored copy of wolfSSL from several years ago is completely normal, that distinction decides whether you look at a product at all.
+
+## Part 6: The fix
+
+[PR 11835](https://github.com/wolfSSL/wolfssl/pull/11835), "wolfSSL_clear: drop the previous peer certificate public key," was merged into master on 3 November 2026 and shipped in 5.9.6 on 18 December. It is 181 added lines against 29 removed, across five files, and most of that is the regression test.
+
+The substance is one new function that frees every certificate key slot and clears its present flag:
+
+```c
+/* Release the public key taken from the peer certificate. */
+void FreePeerCertKeys(WOLFSSL* ssl)
+{
+    (void)ssl;
+#ifndef NO_RSA
+    FreeKey(ssl, DYNAMIC_TYPE_RSA, (void**)&ssl->peerRsaKey);
+    ssl->peerRsaKeyPresent = 0;
+#endif
+#ifdef HAVE_ECC
+    FreeKey(ssl, DYNAMIC_TYPE_ECC, (void**)&ssl->peerEccDsaKey);
+    ssl->peerEccDsaKeyPresent = 0;
+#endif /* HAVE_ECC */
+    /* ... Ed25519, Ed448, Falcon, ML-DSA, SLH-DSA ... */
+}
+```
+
+It is then called from three places, and each one closes a different hole:
+
+| Call site | What it prevents |
+|---|---|
+| `wolfSSL_clear()` | A key surviving into the next handshake on a reused object. This is the CVE |
+| `ProcessPeerCertDecodeKey()` | A key of a different type surviving the arrival of a new certificate, including within one handshake |
+| `FreeHandshakeResources()` | Replaces the inline per type cleanup that was already there, keeping the post-handshake auth guard |
+
+The second call site is the interesting one. Clearing in `wolfSSL_clear()` alone would have fixed the reported CVE. Clearing in `ProcessPeerCertDecodeKey()` fixes the class: from the fix forward, the only key in any slot is the one from the certificate being processed right now, which is the invariant the `validSigAlgo` gate needed all along. The gate was never the bug. The gate's precondition was.
+
+There is also a hazard the fix had to handle, which is a nice illustration of why "just free it" is rarely one line in a library this configurable. Under `WOLFSSL_ASYNC_CRYPT`, a verification that returned `WC_PENDING_E` leaves its event embedded in the peer key structure, with `ssl->asyncDev` pointing at it. Freeing the key underneath a queued event would leave a dangling pointer in the context event queue, so the fix unlinks the event first:
+
+```c
+static void DetachPendingAsyncDev(WOLFSSL* ssl, WC_ASYNC_DEV* asyncDev)
+{
+    /* asyncDev is set when the event is queued. Init alone sets PENDING and
+     * leaves the event unlinked, so do not remove in that window. */
+    if (ssl->asyncDev == asyncDev) {
+        if (asyncDev->event.state == WOLF_EVENT_STATE_PENDING &&
+                ssl->ctx != NULL) {
+            (void)wolfEventQueue_Remove(&ssl->ctx->event_queue,
+                                        &asyncDev->event);
+        }
+        XMEMSET(&asyncDev->event, 0, sizeof(asyncDev->event));
+        ssl->asyncDev = NULL;
+    }
+}
+```
+
+The regression test is worth knowing about because it is also the cleanest statement of the bug. `test_wolfSSL_clear_peer_cert_key` fails a handshake on a name mismatch, calls `wolfSSL_clear()`, and asserts that `peerRsaKey` is NULL. On the unpatched library it reports:
+
+```text
+ERROR - tests/api/test_ssl_cert.c line 4272 failed with:
+    expected: ssl_c->peerRsaKey is null
+```
+
+## Part 7: What to actually do
+
+**Upgrade to 5.9.6.** That release fixes nineteen CVEs, three of them High, so there are reasons to take it beyond this one. Note in particular [CVE-2026-150191](https://github.com/wolfSSL/wolfssl/releases), a stale temporary CA in `wolfSSL_X509_verify_cert()` that lets a forged leaf verify under a real intermediate. It is a different function and a different code path, but it is the same species of bug: state from a previous operation left where a later operation reads it as current.
+
+If you cannot upgrade immediately, the workaround is to stop reusing objects:
+
+```c
+/* instead of this */
+wolfSSL_clear(ssl);
+wolfSSL_set_fd(ssl, newfd);
+
+/* do this */
+wolfSSL_free(ssl);
+ssl = wolfSSL_new(ctx);
+wolfSSL_set_fd(ssl, newfd);
+```
+
+That costs you the allocation you were avoiding, which may be exactly why the code was written the other way, so treat it as a stopgap rather than a fix. The `WOLFSSL_CTX` is the expensive object and it is unaffected: keeping one context and creating a fresh `WOLFSSL` per connection is the normal, supported pattern.
+
+<CollapsibleCode title="Audit: find the reuse pattern and the library version" language="bash">
+```bash
+# 1. Does anything in your tree reuse a connection object?
+#    Both spellings matter: the compat layer maps SSL_clear to wolfSSL_clear.
+grep -rn --include='*.c' --include='*.cc' --include='*.cpp' \
+         --include='*.h' --include='*.hpp' \
+         -e 'wolfSSL_clear[[:space:]]*(' \
+         -e '\bSSL_clear[[:space:]]*(' .
+
+# 2. Which wolfSSL is actually vendored in this build?
+#    Check every copy; embedded trees often carry more than one.
+find . -path '*wolfssl/version.h' -print -exec \
+     grep -H 'LIBWOLFSSL_VERSION_STRING' {} \;
+
+# 3. How many peer verifiable key types does the build enable?
+#    Two or more is the condition for the cross type staleness.
+grep -E 'NO_RSA|HAVE_ECC|HAVE_ED25519|HAVE_ED448|WOLFSSL_HAVE_MLDSA' \
+     wolfssl/options.h
+
+# 4. Is this a TLS 1.3 server with post-handshake auth, where the keys
+#    survive even a successful handshake?
+grep -E 'WOLFSSL_POST_HANDSHAKE_AUTH|WOLFSSL_TLS13' wolfssl/options.h
+```
+</CollapsibleCode>
+
+The order matters. If step 1 returns nothing, steps 2 through 4 are irrelevant and you can close the ticket with a note. If step 1 returns something, you have real work, and the version in step 2 will not save you, because every version is affected.
+
+One trap specific to this ecosystem: wolfSSL is very often vendored, built into firmware, or pulled in as a submodule of something else. A package manager query against your host distribution will miss all of that. The build tree is the source of truth, and on a device the answer may live only in a firmware image.
+
+## Part 8: Detection, honestly
+
+There is not much here, and it is better to say so than to invent a rule.
+
+In TLS 1.3 the `CertificateVerify` message is encrypted, so the mismatch between certificate key type and signature algorithm is invisible to anything that is not an endpoint or a terminating proxy. In TLS 1.2 the `ServerKeyExchange` signature is in the clear, so a sensor that parses handshakes can compare the certificate's key algorithm against the signature algorithm in the key exchange and flag a disagreement. That is a genuine anomaly: in a healthy handshake the server signs with the key in its own certificate.
+
+Two more weak signals, both for a terminating or endpoint vantage point:
+
+- A peer that opens a connection, sends a Certificate that fails validation, and immediately reconnects presenting a **different** certificate. On its own this is noise, since clients retry for dull reasons, but the pairing of a failed certificate with a successful one of a different key type from the same source in the same second is not a pattern that occurs by accident.
+- An application that logs per connection certificate details, if it also logs the negotiated signature algorithm, can be checked after the fact for the same disagreement.
+
+What you cannot do is detect this from the server you are impersonating, because it is not involved. Nothing touches it. This is a bug in the victim's verification, and the only reliable place to find it is the victim's source code.
+
+That is an uncomfortable conclusion for a detection-minded reader, so let me state it plainly: for this CVE, the code audit in Part 7 is not a complement to detection engineering. It is the control.
+
+## Part 9: How to prioritize it
+
+This is a good test case for the argument in [the prioritization post](/posts/cvss-patch-prioritization-epss-kev), because the signals disagree loudly.
+
+| Signal | Value as of 20 December 2026 |
+|---|---|
+| <Term concept="cvss">CVSS</Term> 4.0 base, from wolfSSL | 8.3, High |
+| NVD record | None yet |
+| <Term concept="epss">EPSS</Term> probability | 0.265% |
+| EPSS percentile | 19.15% |
+| <Term concept="kev-catalog">CISA KEV</Term> | Not listed. No wolfSSL CVE has ever been listed |
+| Public exploit | None known |
+
+A dashboard that multiplies severity by likelihood will produce a small number here and bury it. A policy of "patch everything 7.0 and above" will raise it to the top of a queue of thousands. Both are wrong in the same way: they are answering with a score a question that is not about scores.
+
+The question is **presence and reachability**, and for once it has a crisp answer. Does our code call `wolfSSL_clear()`? If no, the correct priority is "not applicable," and you should record that finding so the next scanner report does not re-raise it. If yes, the correct priority is high and the EPSS number is irrelevant to that decision, because EPSS forecasts mass exploitation across the internet, and this bug will never produce mass exploitation. It is reachable only in deployments that happen to use one API pattern, which is precisely the kind of thing a global model cannot see and is not trying to see.
+
+Low EPSS on a conditional vulnerability does not mean you are safe. It means the condition is rare. If you are the condition, the number is about everyone else.
+
+## Part 10: What generalises
+
+**"Clear" is a partial inverse of "init," and the gap grows silently.** `wolfSSL_clear()` is not careless code. It resets dozens of fields and several of them carry comments explaining the exact cross handshake leak being prevented. The failure is structural: every time a field is added to the connection object, two functions must be updated, and only one of them has a test that fails when you forget. Reset functions decay toward incompleteness by default, and the decay is invisible until something downstream treats a leftover as current. If you maintain a reusable state object, the only durable fix is to make the reset total by construction, for example by zeroing a sub-structure wholesale rather than enumerating fields. The strongest evidence for that reading is not this CVE but its sibling: 5.9.6 also fixes CVE-2026-154343, a second incomplete reset in the same function, found by different people, reported through a different channel, and fixed in a different pull request. One missed field is an oversight. Two, in one function, in one release, is the shape of the function itself.
+
+**A cache keyed by type is not proof of binding.** The `validSigAlgo` gate asks "is there a key of this type?" and the code around it reads the answer as "the certificate we just validated uses this type." That inference is valid only under an invariant held somewhere else entirely. Any time a lookup's correctness depends on a property maintained by a different function, write the invariant down next to the lookup, because the lookup will outlive the person who knew about it. The upstream fix implicitly agrees: its most important change is not clearing on reuse but clearing on certificate decode, which converts the invariant from "everybody remembers" to "structurally true."
+
+**Logic bugs in authentication do not look like vulnerabilities while you are reading them.** There is no overflow, no unchecked length, no attacker controlled index. Every individual line is correct. You cannot find this by looking for dangerous patterns, only by asking what each check actually proves and comparing that to what the caller believes it proves. This is the same shape as [the NemesIIS chain](/posts/nemesiis-aspnet-runtime-compilation-rce), where five parsers were each internally correct and the vulnerability lived between them. Here two checks are each internally correct and the vulnerability lives in the assumption that they refer to the same object.
+
+**On who found it.** The CVE record credits the Anthropic OSS Scanner, and seven of the nineteen CVEs in wolfSSL 5.9.6 carry the same credit, each with its own finding identifier. Draw whatever conclusion you like about automated review, but the class is worth noticing: these are not crashes, and no fuzzer finds them, because nothing crashes. They are invariant violations spread across functions that are each individually fine, which is exactly the kind of reading that is tedious for a human and cheap for a machine. Expect more of this category to surface in mature, heavily audited cryptographic code over the next year, and expect the fixes to look like this one: small, structural, and obvious in hindsight.
+
+## References and further reading
+
+- [CVE-2026-150192](https://www.cve.org/CVERecord?id=CVE-2026-150192), the CVE record, assigned by wolfSSL on 19 December 2026
+- [wolfSSL PR 11835](https://github.com/wolfSSL/wolfssl/pull/11835), "wolfSSL_clear: drop the previous peer certificate public key," the fix and its regression test
+- [wolfSSL security vulnerabilities](https://www.wolfssl.com/docs/security-vulnerabilities/), the vendor's running advisory table, which is where the "all previous versions" scoping is stated
+- [wolfSSL Release 5.9.6](https://github.com/wolfSSL/wolfssl/releases), release notes with all nineteen advisories, and the sibling CVE-2026-154343 on the same function
+- [wolfSSL download page](https://www.wolfssl.com/download/) for release bundles
+- [FIRST EPSS](https://www.first.org/epss/data) for the current probability and percentile
+- [CISA KEV catalog](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) to confirm it is still absent
+- Related on this site: [CVSS, EPSS and KEV](/posts/cvss-patch-prioritization-epss-kev) on why a conditional High belongs in a decision procedure rather than a score, and [NemesIIS](/posts/nemesiis-aspnet-runtime-compilation-rce) on the same family of logic bug in a different stack

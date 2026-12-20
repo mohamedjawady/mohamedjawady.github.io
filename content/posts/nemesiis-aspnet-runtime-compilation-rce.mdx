@@ -1,6 +1,6 @@
 ---
 title: "NemesIIS: The Anatomy of a URL That Became Source Code"
-description: "CVE-2026-142748 is three ordinary disagreements about a string, stacked into pre-auth RCE on a default IIS install. The vulnerability class first, then the exploit chain gadget by gadget, then what you can actually detect: IIS log shapes, the compiler process tree, and why the patch is not the end of the incident."
+description: "CVE-2026-142748 is three ordinary disagreements about a string, stacked into pre-auth RCE on a default IIS install. The vulnerability class first, then the exploit chain gadget by gadget, then what you can actually detect: IIS log shapes, the compiler process tree, and why the patch is not the end of the incident. Updated for the NemesIIS Autohunt worm, the agentic exploitation framework behind much of the rest, and CVE-2026-105519, the second IIS bug that needs its own update."
 date: "2026-12-13"
 author: "Mohamed Habib Jaouadi"
 tags: ["vulnerability-research", "iis", "aspnet", "dotnet", "code-injection", "parser-differentials", "detection-engineering", "incident-response", "soc"]
@@ -9,7 +9,7 @@ tags: ["vulnerability-research", "iis", "aspnet", "dotnet", "code-injection", "p
 visibility: "public"
 ---
 
-> **Status note:** this is a live event. CVE-2026-142748 was published on 8 December 2026 and was being exploited in bulk within hours. Everything below reflects the public record as of **13 December 2026**, including the Searchlight Cyber write-up, Microsoft's update tables, and the first week of incident response reporting. Indicator lists and patch coverage will have moved by the time you read it. The mechanics and the detection logic will not.
+> **Status note:** this is a live event. CVE-2026-142748 was published on 8 December 2026 and was being exploited in bulk within hours. Everything below reflects the public record as of **20 December 2026**, including the Searchlight Cyber write-up, Microsoft's security blog and its 15 December update, Microsoft's out-of-band guidance, and two weeks of incident response reporting. Two things have changed materially since the first week and are covered in their own sections below: a **self-propagating worm** now exists, and a **second actively exploited vulnerability in IIS itself**, CVE-2026-105519, was patched out of band on 10 December. Patching one does not patch the other. Indicator lists and patch coverage will have moved again by the time you read this. The mechanics and the detection logic will not.
 
 A single unauthenticated HTTP `GET` request. No login, no user interaction, no second stage. It arrives at a default IIS install that is hosting nothing in particular, and code of the attacker's choosing runs inside `w3wp.exe` as the application pool identity. On Exchange, where the pools run as `LocalSystem`, it runs as SYSTEM.
 
@@ -85,6 +85,26 @@ Before the mechanics, the boundary, because this gets confused constantly.
 The preconditions are all defaults: network access to the web port, ASP.NET 4 enabled in IIS, legacy path handling (on by default for any application that does not target .NET Framework 4.6.2 or later), runtime compilation (the default), and a Visual Basic page on disk, which Windows supplies for free. Searchlight demonstrated it against a **fresh Windows install with IIS and ASP.NET enabled and the default website untouched**. There is no application to be insecure. The platform is the vulnerability.
 
 Discovery credit goes to Adam Kues at Searchlight Cyber, with research assisted by OpenAI's Daybreak models, reported jointly by Searchlight and OpenAI to Microsoft on 2 December 2026.
+
+### The other CVE, and why it matters here
+
+This post is about CVE-2026-142748, but you cannot plan remediation without knowing about its companion. On 10 December, Microsoft shipped an out-of-band update for **CVE-2026-105519**, a separate critical vulnerability in IIS itself, already under active exploitation and added to KEV the same day.
+
+It is a different bug in a different component. Where 142748 is code injection in the .NET Framework runtime compilation pipeline, 105519 is **improper resolution of path equivalence** (CWE-41, CVSS 8.1) in IIS request handling, which lets an unauthenticated attacker walk past ASP.NET Forms authentication and configuration-based URL authorization. Microsoft's own framing calls it "path and query desynchronization," which will sound familiar: it is a close cousin of gadget B below, the same `Request.Path` versus `Request.FilePath` disagreement, reached by a different route. Microsoft's example request shape makes the family resemblance obvious:
+
+```text
+GET /app/(X(A))/secret/h.ashx/[SNIP]/..?\..\[SNIP]\WebResource.axd?id=7
+```
+
+Request.Path resolves to `/app/WebResource.axd`, which the authorization rules permit, while Request.FilePath resolves to `/app/secret/h.ashx`, which is what actually gets served.
+
+The operational point is the one organisations keep getting wrong, so Microsoft states it twice:
+
+> Each vulnerability has its own security update, and both require a server restart. One update does not fix the other.
+
+The December 10 out-of-band Windows update is cumulative and supersedes the December 8 monthly Windows update, so you do not need to install December 8's Windows update first. It does **not** contain the .NET Framework fix for 142748, which ships as its own package. Install both. Microsoft notes that both can go on before a single reboot.
+
+Impact on 105519 runs from access-restriction bypass and source-code disclosure through denial of service to RCE, and it includes machine-key extraction on classic ASP.NET, which means the key-rotation discussion later in this post applies to it too. Unlike 142748, it leaves nothing on disk, so web server request logs are the primary evidence.
 
 ### Gadget A: three dots are two dots
 
@@ -335,9 +355,49 @@ The timeline is the part worth internalising if you set patch windows for a livi
 | 9 Dec | Searchlight publishes the full write-up; IR teams report command execution, machine key theft, Cobalt Strike, cryptominers |
 | 9 Dec | CISA adds the CVE to KEV with a three-day remediation deadline of 12 December |
 | 10 Dec | Microsoft marks it exploited; over 2,300 source addresses; ransomware attempts reported |
+| 10 Dec | Microsoft ships the out-of-band IIS update for CVE-2026-105519; CISA adds that CVE to KEV the same day |
 | 12 Dec | Unit 42 confirms Sorry ransomware deployed to a vulnerable Exchange server |
+| 14 Dec | ESET reports NemesIIS Autohunt, a self-propagating worm |
+| 15 Dec | Microsoft confirms the worm, publishes IOCs, hashes and two new hunting queries |
 
-Reported volume for the first 30 hours is over 625,000 exploit attempts, from roughly 400 new source addresses per hour at peak. That pattern, many independent sources arriving in parallel rather than a spreading front, is consistent with many separate actors and **not** with a worm. Huntress counted 2,261 affected hosts by 02:30 on 10 December. For exposure scale, Cortex Xpanse measured over 1.2 million internet-exposed ASP.NET instances on an affected .NET Framework line across roughly 869,000 addresses, more than 90% of them IIS.
+Reported volume for the first 30 hours is over 625,000 exploit attempts, from roughly 400 new source addresses per hour at peak. Huntress counted 2,261 affected hosts by 02:30 on 10 December, 3,395 servers across roughly 3,066 organisations by 12 December, and at least 3,722 servers across about 3,354 organisations by 15 December. Named victims include NASA and Trend Micro, the latter reporting that one Japan-region server out of more than 50,000 assets reviewed was compromised. For exposure scale, Cortex Xpanse measured over 1.2 million internet-exposed ASP.NET instances on an affected .NET Framework line across roughly 869,000 addresses, more than 90% of them IIS.
+
+The early parallel-arrival pattern, many independent sources at once rather than a spreading front, pointed to many separate actors rather than self-propagation, and for the first week that was the whole story. It is no longer. Both things are now true at once: a large field of independent operators, and, since roughly the second week, an automated worm underneath them.
+
+Microsoft attributes much of the non-worm exploitation to something more interesting than scripted scanning. Its analysts directly observed **ARTEX**, an agentic offensive framework, driving many of the attacks against this CVE alongside other unidentified frameworks. ARTEX leaves an unusually cooperative fingerprint: it writes its own framework name and an intent number into the commands it runs, producing artifacts like `cmd /c echo artex-7421`. The reason this matters beyond novelty is the divergence it produces. Microsoft documents four compromised servers whose post-exploitation objectives barely overlap: machine-key hunting plus Azure Arc identity-endpoint probing on one, HashiCorp Vault and connection-string hunting plus IPC, NETLOGON and SYSVOL access on another, a web shell written under an Office Web Apps root on a third, PrintSpoofer and GodPotato plus Redis probing on a fourth. That is not a campaign with a playbook. It is a goal handed to an agent that then improvises against whatever it finds, and it means the post-exploitation half of your detection cannot assume a fixed sequence of commands. Microsoft expects the same frameworks to be pointed at CVE-2026-105519.
+
+### The worm: NemesIIS Autohunt
+
+ESET identified it on 14 December and Microsoft confirmed it on 15 December. It names itself: the string **NemesIIS Autohunt** appears in the malware, and Microsoft Defender detects the worm component as `Worm:Win32/IISNemes.A`.
+
+The campaign runs on two components, a loader and the worm proper:
+
+1. Exploitation of CVE-2026-142748 makes `w3wp.exe` download and launch the loader, typically `iis.exe`. Other observed loader names are `iisadmin.exe.exe` (the doubled extension is real), `iisadmin.exe`, `dllhost.exe` and `dll.exe`, and Microsoft says the list is not exhaustive.
+2. The loader installs itself, creates a recurring scheduled task running as SYSTEM, fetches and launches the worm, and tries to add its own install paths and processes to Microsoft Defender Antivirus exclusions.
+3. The worm pulls **country-specific IP ranges from IPdeny**, a legitimate public service that publishes country address lists for firewall use, then scans many hosts in parallel, checking HTTP response headers and page content for IIS and ASP.NET identifiers before it spends an exploit attempt. Reporting puts 34 countries in the priority set and 74 in the full target list.
+4. On a fresh host it exploits, downloads and runs the loader again using PowerShell with a `certutil` fallback, and the cycle repeats.
+5. Persistence is two SYSTEM scheduled tasks, **`WinDefUpd`** (every 30 minutes) and **`WinDefUpdBoot`** (at logon).
+6. It reports hostnames to `x.trustx[.]cc/iispost.php` with the user agent `autohunt/1.0`.
+
+Three details there are worth pulling out for defenders. The Defender exclusion attempt means a clean AV report from a compromised host is worth exactly nothing until you have checked the exclusion list, and Microsoft specifically tells you to look for exclusions covering the **ASP.NET temporary compilation directory**. The target selection via IPdeny means the scanning source population is shaped by country lists rather than by anything about your organisation, so there is no targeting signal to read into being hit. And the persistence names are chosen to read as Windows Defender updates in a task list, which is the one place an administrator is least likely to look twice.
+
+The published indicators, defanged as Microsoft defangs them:
+
+| Type | Indicator | Role |
+|---|---|---|
+| SHA-256 | `3915ffe2f8f9bf922b3c2932bc36567d3502eb3d4ea39c6227ebb178715e5647` | Loader (`iis.exe`, `iisadmin.exe.exe`) |
+| SHA-256 | `9a58148e4e1c76300bfb963558d0c8a66bee0a7f8a724ec91b6b3b05c0081b83` | Loader |
+| SHA-256 | `02c28d2dc4913434607a15947b93dc7c6185f7009f190bac8fc648e2d681fd41` | Worm |
+| SHA-256 | `31ded54b265bfca16fcf092de87066e39c57c492a80ad967b5d4cc21998c7ac3` | Worm |
+| Domain | `i.jiancai008[.]com` | Payload host, `/sys/iis.exe` and `/sys/sihosts.exe` |
+| Domain | `i.zhzy999[.]net` | Alternate loader source, `/sys/iis.exe` |
+| Domain | `x.trustx[.]cc` | Loader source and hostname reporting at `/iispost.php` |
+| Domain | `i.vietnam852[.]com` | `/iis.exe` retrieval on ports 80 and 88 |
+| Domain | `site.jiancai008[.]com` | Loader check-in, port 88, `/post.php` |
+| IP | `103.169.206[.]73` | Payload hosting |
+| IP | `177.104.169[.]18` | Reporting |
+
+Treat that table the way Part 3 argues you should treat all tier 1 content: useful today, degrading immediately. The scheduled task names, the Defender exclusion on the compilation directory, and an IIS server initiating outbound scans are the parts that will still be true after the infrastructure rotates.
 
 Post-exploitation has been broad rather than targeted, which fits opportunistic mass exploitation:
 
@@ -356,10 +416,11 @@ Two details from that list change how you should think about response. First, se
 
 Microsoft's fix is a .NET Framework update, and this is where a lot of organisations have gone wrong in the last week.
 
-- The .NET Framework update is a **separate package from the monthly Windows cumulative update** on most versions. A server showing December's Windows update installed can still be entirely vulnerable.
-- **A restart is mandatory.** Until the host restarts, worker processes keep running the old code. A patch management tool reporting the KB as installed with a reboot pending is reporting a vulnerable server.
-- The authoritative check is not the KB list, it is the file version of `System.Web.dll`. Fixed builds are **4.7.4152.0**, **4.8.4813.0**, **4.8.9366.0** and **4.8.10011.0**.
-- **Windows Server 2012 and 2012 R2 have no update and none is expected.** Their Extended Security Update programme ended on 14 October 2026, and command execution has been observed on servers back to 2012 R2 in the wild. Those hosts need to come off the internet. Unofficial micropatches exist, but they are not a long-term answer.
+- The .NET Framework update is a **separate package from the monthly Windows cumulative update** on most versions. A server showing December's Windows update installed can still be entirely vulnerable. Microsoft is explicit that the 10 December out-of-band IIS update "doesn't include" the .NET Framework fix.
+- **You need both December updates.** The .NET Framework update from 8 December for this CVE, and the out-of-band Windows update from 10 December for CVE-2026-105519. The 10 December update is cumulative and supersedes 8 December's Windows update, so you can skip that one, but it carries no .NET Framework fix. Both can be installed before a single reboot.
+- **A restart is mandatory.** Until the host restarts, worker processes keep running the old code. Microsoft: "Actions such as restarting IIS or recycling application pools are not sufficient." A patch management tool reporting the KB as installed with a reboot pending is reporting a vulnerable server.
+- The authoritative check is not the KB list, it is the file version of `System.Web.dll` against the fixed build for your branch, which the MSRC update guide publishes per product. Reported fixed builds are **4.7.4152.0**, **4.8.4813.0**, **4.8.9366.0** and **4.8.10011.0**; the 4.8 figure is corroborated by Microsoft's own hunting query, which flags a device as potentially exploitable when `AspNetVersion < 4.8.4813.0`. Confirm your branch against MSRC rather than against this list.
+- **Windows Server 2012 and 2012 R2 are not among the products Microsoft shipped updates for**, and their Extended Security Update programme ended on 14 October 2026. Command execution has been observed on servers back to 2012 R2 in the wild. Microsoft's own guidance for out-of-support configurations is to check lifecycle and ESU status, move to a supported configuration, and apply the temporary controls below meanwhile. In practice, for an internet-facing 2012 R2 box, that means getting it off the internet. Unofficial micropatches exist, but they are not a long-term answer.
 
 ```powershell
 # The only authoritative patch check on a given host
@@ -583,6 +644,10 @@ Everything above is about catching the request. This tier assumes you did not, a
 | Small `.aspx`, `.ashx` or `.asmx` files in web root subfolders, written by `w3wp.exe` | Any web root | Web shell planted to survive the patch |
 | `project.xml` under `C:\ProgramData\DeviceHealth_<10 hex>` | Disk | MSBuild project loading the Sorry encryptor |
 | Scheduled tasks imitating Edge update components | Task scheduler | Blockchain-C2 Python backdoor persistence |
+| Scheduled tasks named `WinDefUpd` or `WinDefUpdBoot`, running as SYSTEM | Task scheduler | NemesIIS Autohunt worm persistence, every 30 minutes and at logon |
+| `iis.exe`, `iisadmin.exe.exe`, `iisadmin.exe`, `dllhost.exe`, `dll.exe` in unexpected locations | Disk | Worm loader. Note `dllhost.exe` outside `%windir%\system32` and the doubled extension |
+| New Defender Antivirus exclusions, especially on the ASP.NET temporary compilation directory | Defender config | Loader clearing its own path. Check before trusting any AV result from the host |
+| Outbound scanning from a web server, or requests with user agent `autohunt/1.0` | Network telemetry | The worm looking for its next host. A web server should not be initiating scans |
 | ASP.NET event 1316, "Viewstate verification failed" | Application log | Someone probing with a *wrong* key. A correct stolen key produces no error at all |
 
 That last row deserves emphasis, because it inverts in a way people get wrong. ViewState verification failures tell you someone is trying keys they do not have. Successful use of a **stolen** key is silent. If machine keys were on the host and you have not rotated them, absence of event 1316 is not reassurance.
@@ -605,6 +670,12 @@ Get-ChildItem 'C:\inetpub\logs\LogFiles' -Recurse -Filter *.log |
 Get-ChildItem 'C:\Windows\Temp' -File |
   Where-Object { $_.Name -match '^o_[a-z0-9]{6}\.txt$' -or $_.Name -in 'gp.exe', 'zz_probe.txt' }
 
+# Worm persistence and the exclusions its loader adds
+Get-ScheduledTask | Where-Object TaskName -in 'WinDefUpd', 'WinDefUpdBoot' |
+  Select-Object TaskName, State, @{n='User';e={$_.Principal.UserId}}
+(Get-MpPreference).ExclusionPath
+(Get-MpPreference).ExclusionProcess
+
 # Pages compiled since the disclosure
 Get-ChildItem "$env:windir\Microsoft.NET\Framework*\v4.0.30319\Temporary ASP.NET Files" -Recurse -File |
   Where-Object LastWriteTime -ge $since | Sort-Object LastWriteTime |
@@ -625,18 +696,25 @@ Get-WinEvent -FilterHashtable @{ LogName='Security'; Id=4688; StartTime=$since }
 
 Preserve before you rebuild: IIS logs, HTTPERR logs, `C:\Windows\Temp\o_*.txt`, the `Temporary ASP.NET Files` folders, Application and Security event logs, endpoint telemetry, and a memory image if you can get one. Then assume every secret the app pool could read is gone: machine keys, connection string passwords, service account passwords, API keys and certificates.
 
+If you run Defender, the signature names are worth putting into a saved search rather than looking up during an incident. Exploit stage for this CVE: `Exploit:Script/IISNemes.A!gen`, with `!exchg` and `!sp` variants for Exchange and SharePoint, plus `Exploit:Script/IISNemes.BB` through `.BD`. Exploit stage for CVE-2026-105519: `Exploit:Win32/IISMemLeak.BT` and `Exploit:Script/IISLeak.A`. Payload stage, added 15 December: `Trojan:Win64/Convagent.DA!MTB` and `.DB!MTB` for the loader, `Worm:Win32/IISNemes.A` for the worm. The payload detections are separate from the exploit ones, so a host can show one without the other.
+
+One caveat that applies to this whole tier, in Microsoft's words: **"Patching does not remove existing malware or persistence."** The patch stops the next exploit. It does nothing about the scheduled task, the web shell, the Defender exclusion or the stolen key from the previous one.
+
 ### Mitigations, ranked by how much they actually do
 
 | Action | Effect |
 |---|---|
 | Install the .NET Framework update **and restart**, verifying by `System.Web.dll` version | The fix. Nothing else is |
-| Rotate `machineKey` after the restart, synchronised across the farm | Closes the patch-immune ViewState backdoor |
+| Install the 10 December out-of-band Windows update as well | The fix for CVE-2026-105519, which the .NET Framework update does not touch |
+| Rotate `machineKey` after the restart, synchronised across the farm | Closes the patch-immune ViewState backdoor. Both CVEs allow key extraction |
 | Remove the ASP.NET on .NET Framework feature from IIS servers that do not need it | Removes the exposure entirely, since the components are never loaded |
 | Stop and disable `W3SVC` on servers carrying the IIS role but hosting nothing | Removes the exposure |
-| Take Server 2012 and 2012 R2 off the internet | The only available answer, because there is no patch |
-| Set `<httpRuntime targetFramework="4.6.2" />`, or `Switch.System.IO.UseLegacyPathHandling=false`, per application | Breaks gadget A in lab testing, but is **not** a Microsoft workaround, changes path handling behaviour, must be set per application, and is only a way to buy hours |
-| WAF rules (Azure `CVE2026142748`, Akamai Rapid Rule 3000993, Suricata sid 12705019 and 12705018) | Matches the known request shape. CERT-EU warns variants will get through, and Microsoft is explicit that these complement rather than replace the patch |
-| Precompiling the application | Commonly repeated, treat as unverified. Microsoft's scoping says "allows runtime compilation," but the demonstrated exploit compiles a page Windows ships in WinSxS, not one of yours, and it worked against a server hosting no application at all |
+| Take Server 2012 and 2012 R2 off the internet | Effectively the only answer, since Microsoft shipped no update for them and ESU ended in October 2026 |
+| Set `urlLinePragmas="false"` in `<compilation>`, and `LinePragmas="false"` in any `@ Page`, `@ Control` or `@ Master` directive that sets it | **Now an official Microsoft workaround**, and the one aimed squarely at gadget C. The default is already false, so this is about finding the places that set it true. Microsoft says do this in every application, including .NET Framework 2.0 to 3.5 ones |
+| Set `<httpRuntime targetFramework="4.6.2" />` or later, or `Switch.System.IO.UseLegacyPathHandling=false` | **Also now an official Microsoft workaround**, breaking gadget A. Must be set per application, changes path handling behaviour, and cannot be turned off at all for .NET Framework 2.0 to 3.5 applications. Note that `targetFramework` on `<compilation>` does not do it; it has to be on `<httpRuntime>` |
+| WAF rules (Azure publishes separate rule sets per CVE, Akamai Rapid Rule 3000993, Suricata sid 12705019 and 12705018) | Matches the known request shape. CERT-EU warns variants will get through, and Microsoft is explicit that these complement rather than replace the patch |
+| Audit and remove Microsoft Defender Antivirus exclusions, especially on the ASP.NET temporary compilation directory | Not prevention, but the worm's loader adds exclusions, so a clean AV result on a compromised host is meaningless until you have checked |
+| Precompiling the application | Commonly repeated, treat as unverified. Microsoft's own mitigation guidance never recommends it, the demonstrated exploit compiles a page Windows ships in WinSxS rather than one of yours, and it worked against a server hosting no application at all |
 | Reverse proxy in front | Nothing. It forwards the request unchanged |
 | `<sessionState cookieless="UseCookies" />` | Nothing. `aspnet_filter.dll` still strips the token |
 
@@ -664,13 +742,16 @@ Primary research and disclosure:
 
 - Searchlight Cyber: the [NemesIIS advisory](https://slcyber.io/research/nemesiis) (8 December 2026) and the full technical write-up, [NemesIIS: The Path to RCE in Microsoft IIS](https://slcyber.io/research/nemesiis-writeup) (9 December 2026). The source for every gadget, code excerpt and request in Part 2.
 - Microsoft Security Response Center: [CVE-2026-142748](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748), for the authoritative KB and fixed-build tables.
-- CISA: the [Known Exploited Vulnerabilities catalog](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) entry, added 9 December 2026.
+- Microsoft Security Blog: [Critical ASP.NET and IIS vulnerabilities: exploitation, mitigation, and Microsoft Defender guidance](https://www.microsoft.com/en-us/security/blog/2026/12/11/critical-asp-net-iis-vulnerabilities-exploitation-mitigation-microsoft-defender-guidance/) (11 December 2026, updated 15 December). The source for the official workarounds, the ARTEX observations, the worm chain, the IOC table and the Defender detection names.
+- Microsoft Security Response Center: [Customer guidance for the out-of-band IIS security update (CVE-2026-105519)](https://www.microsoft.com/en-us/msrc/blog/2026/12/customer-guidance-for-the-out-of-band-iis-security-update-cve-2026-105519) (10 December 2026, revised 12 December), including the KB table and the "install both updates" instruction.
+- CISA: the [Known Exploited Vulnerabilities catalog](https://www.cisa.gov/known-exploited-vulnerabilities-catalog), which lists CVE-2026-142748 from 9 December 2026 and CVE-2026-105519 from 10 December 2026.
 
 Exploitation and detection:
 
 - Unit 42: [NemesIIS: Critical Unauthenticated Vulnerabilities in Microsoft IIS and ASP.NET Actively Exploited](https://unit42.paloaltonetworks.com/nemesiis-cve-2026-142748/), including the Sorry ransomware chain and the Cortex XQL hunt the stack-trace indicators above come from.
 - CrowdStrike: [CrowdStrike Responds to Mass Opportunistic Exploitation of NemesIIS](https://www.crowdstrike.com/en-us/blog/crowdstrike-responds-to-exploitation-nemesiis/).
 - Huntress: [Exploitation of NemesIIS Targets IIS Servers Running ASP.NET](https://www.huntress.com/blog/nemesiis-exploitation-iis-aspnet), the source of the affected-host counts and the `aspnet_webadmin` log regexes.
+- ESET Research, which first identified the NemesIIS Autohunt worm on 14 December 2026, a day before Microsoft's confirmation.
 - ThreatDefence: [NemesIIS CVE-2026-142748: IIS RCE Patching and Hunting](https://threatdefence.com/article/nemesiis-cve-2026-142748-iis-aspnet-rce-patching-hunting), the most complete public hunting pack, and the origin of the KQL adapted above.
 - Kudelski Security: [ASP.NET Runtime Compilation Code Injection Leading to Unauthenticated RCE](https://kudelskisecurity.com/research/nemesiis), for the timeline and the lab matrix of which configurations the chain fails against.
 

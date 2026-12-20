@@ -6,7 +6,7 @@ author: "Mohamed Habib Jaouadi"
 tags: ["http", "webservers", "cybersecurity", "threat-analysis", "malware", "phishing", "rest-api", "blue-team", "threat-hunting", "siem", "network-analysis"]
 banner: "/banners/posts/http-deep-dive-cybersecurity.jpg"
 bannerAlt: "HTTP Protocol Analysis and Cybersecurity Fundamentals"
-visibility: "draft"
+visibility: "public"
 ---
 
 > **Blue Team Focus:** This guide is designed specifically for blue team professionals, SOC analysts, and incident responders who need to understand HTTP traffic analysis for threat detection, hunting, and incident response operations.
@@ -39,6 +39,38 @@ http://example.com:8000/mysite/index.html?key1=val&key2=val
 ```
 
 Breaking this down, the **protocol** (http) tells us this is unencrypted traffic that we can fully inspect. The **subdomain** and **domain** (example.com) represent the target the user is trying to reach. The **port** (8000) is non-standard, which immediately makes this traffic more interesting from a security perspective since most legitimate web traffic uses the default port 80 for HTTP. The **path** (/mysite/index.html) shows the specific resource being requested, and the **parameters** (key1=val&key2=val) represent data being passed to the server that could contain anything from search terms to encoded commands.
+
+<div style={{ display: "flex", flexDirection: "column", alignItems: "center", margin: "2.5rem 0" }}>
+  <svg viewBox="0 0 640 250" style={{ width: "100%", maxWidth: "620px" }} role="img" aria-label="The URL http colon slash slash example.com colon 8000 slash mysite slash index.html question mark key1 equals val ampersand key2 equals val, split into five coloured parts: scheme, host, port, path and query string, each with a note on what it tells a defender.">
+    <rect x="76" y="34" width="59" height="26" fill="#ef4444" fillOpacity="0.14" />
+    <rect x="135" y="34" width="92" height="26" fill="#0ea5e9" fillOpacity="0.14" />
+    <rect x="227" y="34" width="42" height="26" fill="#f59e0b" fillOpacity="0.16" />
+    <rect x="269" y="34" width="151" height="26" fill="#10b981" fillOpacity="0.14" />
+    <rect x="420" y="34" width="152" height="26" fill="#a855f7" fillOpacity="0.14" />
+    <text x="76" y="53" fill="currentColor" fontSize="14" fontFamily="monospace" xmlSpace="preserve">http://example.com:8000/mysite/index.html?key1=val&key2=val</text>
+
+    <rect x="100" y="94" width="11" height="11" fill="#ef4444" fillOpacity="0.55" />
+    <text x="120" y="104" fill="currentColor" fontSize="10" fontFamily="monospace">scheme</text>
+    <text x="215" y="104" fill="currentColor" fontSize="9.5" opacity="0.7">cleartext, so every byte below is readable on the wire</text>
+
+    <rect x="100" y="122" width="11" height="11" fill="#0ea5e9" fillOpacity="0.55" />
+    <text x="120" y="132" fill="currentColor" fontSize="10" fontFamily="monospace">host</text>
+    <text x="215" y="132" fill="currentColor" fontSize="9.5" opacity="0.7">the name to check against DNS, age and reputation</text>
+
+    <rect x="100" y="150" width="11" height="11" fill="#f59e0b" fillOpacity="0.6" />
+    <text x="120" y="160" fill="currentColor" fontSize="10" fontFamily="monospace">port</text>
+    <text x="215" y="160" fill="currentColor" fontSize="9.5" opacity="0.7">non-standard, which is worth a second look on its own</text>
+
+    <rect x="100" y="178" width="11" height="11" fill="#10b981" fillOpacity="0.55" />
+    <text x="120" y="188" fill="currentColor" fontSize="10" fontFamily="monospace">path</text>
+    <text x="215" y="188" fill="currentColor" fontSize="9.5" opacity="0.7">the resource, and where traversal and staging patterns show</text>
+
+    <rect x="100" y="206" width="11" height="11" fill="#a855f7" fillOpacity="0.55" />
+    <text x="120" y="216" fill="currentColor" fontSize="10" fontFamily="monospace">query</text>
+    <text x="215" y="216" fill="currentColor" fontSize="9.5" opacity="0.7">attacker-controlled data: encoded commands hide here</text>
+  </svg>
+  <p style={{ fontSize: "0.85rem", opacity: 0.7, marginTop: "0.75rem" }}>Five fields, five different questions. Most URL-based detection is some combination of asking them at once: an unusual port, a young domain and a long encoded query is a different thing from any one of the three.</p>
+</div>
 
 ### Setting Up a Web Server
 
@@ -95,11 +127,34 @@ API key leakage in logs or traffic represents a critical security failure that c
 
 ## HTTP Methods and Headers
 
-Understanding HTTP methods and headers is fundamental to effective traffic analysis because they reveal the intent and context of each communication. The most common HTTP methods each serve different purposes: GET requests retrieve data and represent the majority of web traffic, POST requests submit data to servers and often contain sensitive information, PUT requests upload resources and might indicate file transfers, DELETE requests remove resources and could signal destructive activities, HEAD requests get headers only (often used for reconnaissance), and OPTIONS requests check available methods (frequently used by attackers to probe server capabilities).
+Understanding HTTP methods and headers is fundamental to effective traffic analysis because they reveal the intent and context of each communication.
 
-Request headers provide crucial context about each communication. The Host header tells you exactly which domain was being accessed, which is essential for virtual hosting environments where multiple websites share the same IP address. The User-Agent header reveals what client software made the request, and anomalies here often indicate malware or automated tools. The Referer header shows the previous page URL (despite the misspelling in the official specification), which helps you understand user navigation patterns and can reveal malicious redirections. Cookie headers contain session and tracking data that can expose authentication tokens and user identification information. Accept headers indicate what content types, languages, and encodings the client will accept.
+| Method | What it does | What it means to an analyst |
+|---|---|---|
+| `GET` | Retrieves a resource | The bulk of normal traffic. Interesting when the URI carries encoded data, or when the same URI is fetched on a fixed interval |
+| `POST` | Submits data | Where credentials, form data and exfiltrated content live. A POST to `/` with no referer is rarely a human |
+| `PUT` | Uploads a resource | Should be rare or disabled. Its presence on an app that does not use it suggests probing or a webshell |
+| `DELETE` | Removes a resource | Destructive, and almost never something a browser issues on its own |
+| `HEAD` | Headers only, no body | Cheap reconnaissance. Used to check existence and size without downloading |
+| `OPTIONS` | Lists allowed methods | Legitimate as a CORS preflight. Outside that pattern it is enumeration |
 
-Response headers from servers provide equally important information for security analysis. The Server header reveals the web server software and version, which can help both defenders understand their infrastructure and attackers identify potential vulnerabilities. Content-Type headers specify what type of file is being returned, and mismatches between the stated content type and actual file content can indicate malicious activity. Content-Length headers show the size of the response body, which helps identify unusually large data transfers. Set-Cookie headers instruct clients to store cookie data, and these often contain session tokens and authentication information that require protection.
+The last two deserve a caveat that gets missed: `HEAD` and `OPTIONS` are both ordinary parts of normal web traffic, so neither is an indicator on its own. What makes them interesting is volume and context, a burst of `OPTIONS` against paths that have no CORS reason to exist, or `HEAD` sweeping a directory structure.
+
+Headers are where most of the analytic value sits, in both directions:
+
+| Header | Direction | What it gives you |
+|---|---|---|
+| `Host` | Request | The domain actually requested, which is what you need when many sites share one IP |
+| `User-Agent` | Request | The client's self-description. Entirely attacker controlled, so useful for clustering, weak as proof |
+| `Referer` | Request | The previous page, misspelled in the spec and still misspelled today. Reveals redirect chains |
+| `Cookie` | Request | Session and tracking state, and a favourite hiding place for encoded C2 data |
+| `Accept` | Request | Content types, languages and encodings. Malware often sends a shorter or odder set than a browser |
+| `Server` | Response | Software and version, which is what an attacker reads to pick an exploit |
+| `Content-Type` | Response | The declared type. Compare it against what the bytes actually are |
+| `Content-Length` | Response | Transfer size, the cheapest exfiltration signal you have |
+| `Set-Cookie` | Response | Issued session state, and where you check the security flags |
+
+Of those, the one worth building a detection on first is the `Content-Type` and content mismatch, because it survives rebranding. An attacker can change domains, paths, user agents and payload hashes between campaigns without changing the fact that an executable has to arrive as bytes that start with `MZ`.
 
 ### Blue Team Header Analysis
 
@@ -108,15 +163,19 @@ Security-focused header analysis reveals critical information about both your ow
 Consider these examples of missing security headers that represent red flags:
 
 ```http
-# Missing these headers indicates poor security posture
+# Headers whose absence indicates a weak configuration
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
-X-XSS-Protection: 1; mode=block
 Strict-Transport-Security: max-age=31536000
 Content-Security-Policy: default-src 'self'
+
+# Set this one to 0, or leave it out entirely
+X-XSS-Protection: 0
 ```
 
 The X-Content-Type-Options header with the "nosniff" directive prevents browsers from trying to guess content types, which can prevent certain types of attacks. When this header is missing, it indicates the server isn't taking steps to prevent content-type confusion attacks. The X-Frame-Options header set to "DENY" prevents the page from being embedded in frames, protecting against clickjacking attacks. The Strict-Transport-Security header enforces HTTPS connections for the specified duration (31536000 seconds equals one year), and its absence suggests the site isn't enforcing encrypted connections.
+
+`X-XSS-Protection` is the exception in that list, and it points the other way. It controlled a browser-side XSS filter that Chrome removed in 2019 and that Firefox never shipped at all. The filter could itself be abused to introduce vulnerabilities into otherwise safe pages, which is why the OWASP cheat sheet now says not to set the header or to turn it off explicitly with `X-XSS-Protection: 0`, and why `Content-Security-Policy` is the control that actually does this job. If your scanner still flags a missing `X-XSS-Protection` as a finding, the scanner is out of date, not the server.
 
 Suspicious header values often reveal either information disclosure vulnerabilities or potential malicious activity:
 
@@ -134,23 +193,69 @@ The first example shows excessive information disclosure where the server reveal
 Wireshark filters for header analysis help you quickly identify security issues during live traffic analysis or when reviewing packet captures. Here are practical examples you can use:
 
 ```
-# Detect information disclosure in Server headers
-http.response and http.server contains "Apache/" or http.server contains "nginx/" or http.server contains "IIS/"
+# Detect information disclosure in Server headers.
+# The parentheses matter: "and" binds tighter than "or" in Wireshark.
+http.response and (http.server contains "Apache/" or http.server contains "nginx/" or http.server contains "IIS/")
 
 # Find responses missing security headers  
-http.response and not http.header.value contains "X-Content-Type-Options" and not http.header.value contains "X-Frame-Options"
+http.response and !(http.response.line contains "X-Content-Type-Options") and !(http.response.line contains "X-Frame-Options")
 
 # Identify suspicious content types
 http.response and (http.content_type contains "application/octet-stream" or http.content_type contains "application/x-msdownload")
 ```
 
-The first filter captures HTTP responses that contain server version information in the Server header, allowing you to identify systems that are disclosing potentially sensitive version details. The second filter finds HTTP responses that are missing critical security headers like X-Content-Type-Options and X-Frame-Options, which could indicate poorly configured web servers. The third filter identifies responses with suspicious content types that are often used to disguise malicious files, such as generic binary streams or Windows executable downloads that might not be legitimate software updates.
+The first filter captures HTTP responses that contain server version information in the Server header, allowing you to identify systems that are disclosing potentially sensitive version details. The second filter finds HTTP responses that are missing critical security headers like X-Content-Type-Options and X-Frame-Options, which could indicate poorly configured web servers. It matches on `http.response.line`, which holds each raw header line, because Wireshark has no generic "any header value" field. It is also written with `!(...)` rather than `not ... contains`, for the reason given in the pitfalls table at the end of this section. The third filter identifies responses with suspicious content types that are often used to disguise malicious files, such as generic binary streams or Windows executable downloads that might not be legitimate software updates.
 
 ## HTTP in the Cyber Kill Chain
 
 HTTP plays a central role throughout nearly every phase of modern cyber attacks, making it essential for blue teams to understand how attackers leverage this ubiquitous protocol. During the delivery and exploitation phase, attackers use HTTP to host exploit kits that target browser vulnerabilities, create convincing phishing sites that mimic legitimate services, and distribute fake software updates that actually contain malware. The installation phase relies heavily on HTTP for downloading malicious executables and deploying server-side scripts that provide persistence on compromised systems.
 
 Perhaps most importantly for ongoing threat detection, HTTP serves as the backbone for command and control operations. Malware uses periodic GET and POST requests to check for new instructions from attackers, often disguising these communications as normal web traffic. Finally, during data exfiltration, attackers encode or encrypt sensitive data and upload it through HTTP requests that appear legitimate but actually represent significant data breaches.
+
+<div style={{ display: "flex", flexDirection: "column", alignItems: "center", margin: "2.5rem 0" }}>
+  <svg viewBox="0 0 640 230" style={{ width: "100%", maxWidth: "620px" }} role="img" aria-label="Five attack stages across the top, delivery, exploitation, installation, command and control, and exfiltration, each with the role HTTP plays beneath it. Delivery carries phishing links, malvertising and fake updates. Exploitation is either a browser exploit or the user being told to run the payload. Installation is a payload fetch to a stager. Command and control is periodic GET and POST traffic. Exfiltration is uploads or long encoded URIs.">
+    <rect x="16" y="26" width="112" height="34" rx="4" fill="#ef4444" fillOpacity="0.09" stroke="#ef4444" strokeOpacity="0.4" />
+    <text x="72" y="47" textAnchor="middle" fill="currentColor" fontSize="10" fontWeight="bold">delivery</text>
+    <text x="72" y="80" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">phishing links,</text>
+    <text x="72" y="92" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">malvertising,</text>
+    <text x="72" y="104" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">fake updates</text>
+
+    <rect x="140" y="26" width="112" height="34" rx="4" fill="#ef4444" fillOpacity="0.09" stroke="#ef4444" strokeOpacity="0.4" />
+    <text x="196" y="47" textAnchor="middle" fill="currentColor" fontSize="10" fontWeight="bold">exploitation</text>
+    <text x="196" y="80" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">a browser exploit,</text>
+    <text x="196" y="92" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">or the user is</text>
+    <text x="196" y="104" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">told to run it</text>
+
+    <rect x="264" y="26" width="112" height="34" rx="4" fill="#f59e0b" fillOpacity="0.09" stroke="#f59e0b" strokeOpacity="0.4" />
+    <text x="320" y="47" textAnchor="middle" fill="currentColor" fontSize="10" fontWeight="bold">installation</text>
+    <text x="320" y="80" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">a payload fetch,</text>
+    <text x="320" y="92" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">often to a stager</text>
+    <text x="320" y="104" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">on a clean host</text>
+
+    <rect x="388" y="26" width="112" height="34" rx="4" fill="#a855f7" fillOpacity="0.09" stroke="#a855f7" strokeOpacity="0.4" />
+    <text x="444" y="47" textAnchor="middle" fill="currentColor" fontSize="10" fontWeight="bold">command and control</text>
+    <text x="444" y="80" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">periodic GET and</text>
+    <text x="444" y="92" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">POST, data hidden</text>
+    <text x="444" y="104" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">in headers and cookies</text>
+
+    <rect x="512" y="26" width="112" height="34" rx="4" fill="#0ea5e9" fillOpacity="0.09" stroke="#0ea5e9" strokeOpacity="0.4" />
+    <text x="568" y="47" textAnchor="middle" fill="currentColor" fontSize="10" fontWeight="bold">exfiltration</text>
+    <text x="568" y="80" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">uploads, or many</text>
+    <text x="568" y="92" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">small encoded</text>
+    <text x="568" y="104" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">requests over time</text>
+
+    <line x1="128" y1="43" x2="136" y2="43" stroke="currentColor" strokeWidth="1" opacity="0.3" />
+    <line x1="252" y1="43" x2="260" y2="43" stroke="currentColor" strokeWidth="1" opacity="0.3" />
+    <line x1="376" y1="43" x2="384" y2="43" stroke="currentColor" strokeWidth="1" opacity="0.3" />
+    <line x1="500" y1="43" x2="508" y2="43" stroke="currentColor" strokeWidth="1" opacity="0.3" />
+
+    <line x1="16" y1="138" x2="624" y2="138" stroke="currentColor" strokeWidth="1" opacity="0.2" />
+    <text x="320" y="162" textAnchor="middle" fill="currentColor" fontSize="10.5">one protocol, five different shapes</text>
+    <text x="320" y="186" textAnchor="middle" fill="currentColor" fontSize="9" opacity="0.65">which is why a single "suspicious HTTP" rule never works, and why the</text>
+    <text x="320" y="200" textAnchor="middle" fill="currentColor" fontSize="9" opacity="0.65">useful detections are written per stage against the shape of that stage</text>
+  </svg>
+  <p style={{ fontSize: "0.85rem", opacity: 0.7, marginTop: "0.75rem" }}>HTTP appears in every phase, carrying something different each time. The delivery stage looks like browsing, the C2 stage looks like polling, and the exfiltration stage looks like an upload. Nothing about the protocol distinguishes them.</p>
+</div>
 
 ## Blue Team HTTP Monitoring Strategy
 
@@ -163,6 +268,35 @@ The proxy and firewall logs layer provides visibility into user browsing behavio
 Application-level monitoring captures events specific to your web applications and services. This includes web application firewall (WAF) logs that show attack attempts and policy violations, application-specific security events that reveal attempted exploitations, and API gateway logs that provide insight into how your services are being accessed and potentially abused.
 
 The endpoint detection layer provides the final piece of the puzzle by correlating network activity with endpoint behavior. This includes browser-based security events that show client-side attacks, process-to-network correlation that links running programs to network communications, and endpoint data loss prevention (DLP) systems that can identify sensitive data in HTTP communications.
+
+<div style={{ display: "flex", flexDirection: "column", alignItems: "center", margin: "2.5rem 0" }}>
+  <svg viewBox="0 0 640 280" style={{ width: "100%", maxWidth: "620px" }} role="img" aria-label="Four monitoring layers, each with what it sees and what it is blind to. Network sees every connection but is blind to encrypted payloads. Proxy sees URLs and user identity but is blind to anything that bypasses it. Application and WAF see the decoded request but only for applications you own. Endpoint sees the process behind the request but only where the agent is installed.">
+    <rect x="20" y="18" width="600" height="56" rx="4" fill="#0ea5e9" fillOpacity="0.05" stroke="currentColor" strokeOpacity="0.15" />
+    <rect x="20" y="18" width="5" height="56" fill="#0ea5e9" />
+    <text x="40" y="40" fill="currentColor" fontSize="11" fontWeight="bold">network</text>
+    <text x="150" y="40" fill="currentColor" fontSize="9.5" opacity="0.75">every connection, timing, volume, TLS fingerprints</text>
+    <text x="150" y="60" fill="#ef4444" fontSize="9.5" opacity="0.9">blind to: anything inside TLS, which is now nearly everything</text>
+
+    <rect x="20" y="86" width="600" height="56" rx="4" fill="#10b981" fillOpacity="0.05" stroke="currentColor" strokeOpacity="0.15" />
+    <rect x="20" y="86" width="5" height="56" fill="#10b981" />
+    <text x="40" y="108" fill="currentColor" fontSize="11" fontWeight="bold">proxy</text>
+    <text x="150" y="108" fill="currentColor" fontSize="9.5" opacity="0.75">full URLs, the user behind them, policy decisions</text>
+    <text x="150" y="128" fill="#ef4444" fontSize="9.5" opacity="0.9">blind to: whatever routes around it, which malware tries first</text>
+
+    <rect x="20" y="154" width="600" height="56" rx="4" fill="#f59e0b" fillOpacity="0.05" stroke="currentColor" strokeOpacity="0.15" />
+    <rect x="20" y="154" width="5" height="56" fill="#f59e0b" />
+    <text x="40" y="176" fill="currentColor" fontSize="11" fontWeight="bold">application</text>
+    <text x="150" y="176" fill="currentColor" fontSize="9.5" opacity="0.75">the decoded request, after TLS and after parsing</text>
+    <text x="150" y="196" fill="#ef4444" fontSize="9.5" opacity="0.9">blind to: every service you do not own, and outbound traffic</text>
+
+    <rect x="20" y="222" width="600" height="56" rx="4" fill="#a855f7" fillOpacity="0.05" stroke="currentColor" strokeOpacity="0.15" />
+    <rect x="20" y="222" width="5" height="56" fill="#a855f7" />
+    <text x="40" y="244" fill="currentColor" fontSize="11" fontWeight="bold">endpoint</text>
+    <text x="150" y="244" fill="currentColor" fontSize="9.5" opacity="0.75">which process made the request, before any encryption</text>
+    <text x="150" y="264" fill="#ef4444" fontSize="9.5" opacity="0.9">blind to: unmanaged hosts, and whatever disabled the agent</text>
+  </svg>
+  <p style={{ fontSize: "0.85rem", opacity: 0.7, marginTop: "0.75rem" }}>The blind spots are the point. Each layer covers the one above it, which is why the layers are worth more together than the best single one is alone.</p>
+</div>
 
 ### SIEM Integration Strategies
 
@@ -248,7 +382,7 @@ http.request and http.user_agent contains "Windows NT 10" and http.user_agent co
 
 The first filter looks for User-Agent strings containing words commonly associated with automated tools, which might indicate reconnaissance or scraping activities. The second filter identifies very outdated browser versions like Internet Explorer 8, which would be highly suspicious in modern environments and often indicates malware. The third filter identifies a specific version mismatch where someone claims to be running Windows 10 but with a very old version of Chrome (version 45), which suggests spoofing attempts.
 
-Understanding malware family signatures helps with attribution and threat intelligence. Here are some examples of known malware User-Agent patterns:
+Published malware User-Agent strings are worth knowing, as long as you are clear about what they are for. These are examples that have appeared in analysed samples:
 
 ```http
 # Zeus Banking Trojan
@@ -261,7 +395,19 @@ User-Agent: Mozilla/5.0 (Windows NT 6.1; WOW64; Trident/7.0; rv:11.0) like Gecko
 User-Agent: Mozilla/5.0 (compatible; MSIE 9.0; Windows NT 6.1; WOW64; Trident/5.0)
 ```
 
-The Zeus banking trojan example shows an outdated Internet Explorer 8 User-Agent that would be highly suspicious in modern environments. The Emotet example attempts to mimic Internet Explorer 11 but uses specific version numbers that security researchers have identified as indicators. The Cobalt Strike example shows the default User-Agent used by this penetration testing framework when it's used maliciously.
+Read those as cluster hints, not as detections. Every one of them is a verbatim copy of a real Internet Explorer string, so each also matches genuine traffic from any host that still presents one, and alerting on them directly produces false positives in proportion to how much legacy software you run. The Cobalt Strike string is the framework's out-of-the-box value, which means it only appears when an operator has not changed it, and changing it is one line of a malleable C2 profile.
+
+What survives is the structural check rather than the literal string. A User-Agent claiming `Windows NT 10.0` alongside a browser build that predates Windows 10 is self-contradictory regardless of which family sent it. A single host presenting six different User-Agents in an hour is odd whatever they say. A User-Agent that appears exactly once in your entire environment is worth a look even if it is perfectly well formed, and that query is cheap to run against any proxy log:
+
+```sql
+-- Rarity, not reputation: the strings almost nobody in your estate sends
+SELECT user_agent, COUNT(*) AS hits, COUNT(DISTINCT src_ip) AS hosts
+FROM proxy_logs
+WHERE ts > NOW() - INTERVAL '30 days'
+GROUP BY user_agent
+HAVING COUNT(DISTINCT src_ip) <= 2
+ORDER BY hits ASC;
+```
 
 Cookie analysis provides another powerful avenue for detecting malicious activity because malware command and control often uses distinctive cookie patterns. Consider these real-world examples from the ChChes malware and NotPetya campaigns:
 
@@ -307,7 +453,7 @@ Additional Wireshark detection filters for cookie security issues:
 http and (http.cookie contains "javascript:" or http.cookie contains "<script" or http.cookie contains "eval(")
 
 # Find cookies transmitted over HTTP (security risk)
-http and not ssl and http.cookie
+http and !tls and http.cookie
 
 # Identify cookies without security flags
 http and http.cookie and not http.set_cookie contains "HttpOnly" and not http.set_cookie contains "Secure"
@@ -349,7 +495,7 @@ Wireshark filters for Base64 detection help identify encoded malicious content i
 
 ```
 # Detect Base64 patterns in POST data
-http.request.method == POST and http matches "[A-Za-z0-9+/]{40,}={0,2}"
+http.request.method == "POST" and http matches "[A-Za-z0-9+/]{40,}={0,2}"
 
 # Find Base64 in URL parameters
 http.request.uri contains "=" and http.request.uri matches "[A-Za-z0-9+/]{20,}={0,2}"
@@ -384,26 +530,31 @@ http and frame.time_delta > 55 and frame.time_delta < 65
 # Detect high-frequency requests to single domain
 http.request and ip.dst == 192.168.1.100
 
-# Find requests to IP addresses instead of domain names
-http.request and ip.dst matches "^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$" and not http.host matches "^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$"
+# Find requests whose Host is a bare IP address rather than a name.
+# Match on http.host: ip.dst is an address field, not text, so a
+# regex against it does not do what it looks like it does.
+http.request and http.host matches "^[0-9]{1,3}(\\.[0-9]{1,3}){3}(:[0-9]+)?$"
 
 # Identify large HTTP responses (potential data exfiltration)
 http.response and frame.len > 1000000
 ```
 
-The first filter identifies HTTP traffic with consistent timing intervals (between 55-65 seconds), which could indicate automated beaconing behavior typical of malware command and control. The second filter focuses on high-frequency requests to a specific IP address, helping you analyze traffic patterns to potentially compromised systems. The third filter identifies requests made directly to IP addresses rather than domain names, which is often suspicious as legitimate web browsing typically uses domain names. The fourth filter finds large HTTP responses over 1MB, which could indicate bulk data transfers or exfiltration attempts.
+The first filter identifies HTTP traffic with consistent timing intervals (between 55-65 seconds), which could indicate automated beaconing behavior typical of malware command and control. The second filter focuses on high-frequency requests to a specific IP address, helping you analyze traffic patterns to potentially compromised systems. The third filter identifies requests whose Host header is a bare IP address rather than a name, which is often suspicious because legitimate browsing resolves names. Note that it matches on `http.host` rather than `ip.dst`: every request has an `ip.dst`, so testing that field for an address shape matches everything, while the Host header is the place the client records what it thought it was asking for. The fourth filter finds large HTTP responses over 1MB, which could indicate bulk data transfers or exfiltration attempts.
 
 Additional timing and behavioral analysis filters:
 
 ```
-# Detect off-hours activity (adjust time range as needed)
-http and frame.time >= "22:00:00" or frame.time <= "06:00:00"
+# Detect off-hours activity. frame.time compares against a full
+# timestamp, so bound it with a date, and keep the whole time test
+# inside parentheses or "and http" will not apply to both sides.
+http and (frame.time >= "2026-01-01 22:00:00" or frame.time <= "2026-01-02 06:00:00")
 
 # Find POST requests to root path (potential C2)
-http.request.method == POST and http.request.uri == "/"
+http.request.method == "POST" and http.request.uri == "/"
 
-# Identify connections to non-standard HTTP ports
-http and tcp.port != 80 and tcp.port != 443 and tcp.port != 8080
+# Identify connections to non-standard HTTP ports.
+# Written as !(tcp.port == N): see the pitfalls table below.
+http and !(tcp.port == 80) and !(tcp.port == 443) and !(tcp.port == 8080)
 ```
 
 These filters help identify temporal anomalies (off-hours activity), suspicious request patterns (POST to root), and unusual service configurations (non-standard ports) that often indicate malicious activity.
@@ -453,7 +604,7 @@ http.response and frame.len > 10000000
 http.request.uri matches "\\.(exe|scr|bat|cmd|ps1|jar|app|dmg|vbs)$"
 
 # Identify downloads from non-standard ports
-http.response and tcp.port != 80 and tcp.port != 443 and (http.request.uri contains ".exe" or http.request.uri contains ".zip")
+http.response and !(tcp.port == 80) and !(tcp.port == 443) and (http.request.uri contains ".exe" or http.request.uri contains ".zip")
 ```
 
 The first filter identifies downloads of executable files that could represent malware distribution. The second filter finds large file transfers over 10MB, which could indicate either malware downloads or data exfiltration. The third filter uses regex to identify files with potentially dangerous extensions. The fourth filter combines file downloads with non-standard ports, which often indicates suspicious or unauthorized file distribution.
@@ -473,9 +624,26 @@ http.response and (http.request.uri contains ".jpg" or http.request.uri contains
 
 These filters identify discrepancies between file extensions and declared content types, which often indicates attempts to bypass security controls or disguise malicious content as legitimate files.
 
+### Four Wireshark filter traps worth knowing
+
+Every filter above is written to avoid these, and they are the reason a copied filter sometimes returns nonsense rather than nothing:
+
+| Trap | What goes wrong | Write it this way |
+|---|---|---|
+| `tcp.port != 80` | A packet has two `tcp.port` occurrences, source and destination. The expression is true when *either* differs, so it matches almost everything | `!(tcp.port == 80)` |
+| `ssl.` anything | Wireshark renamed the dissector to `tls` in version 3.0. Old filters silently stop matching | `tls.handshake.type == 1` |
+| `and` versus `or` | `and` binds tighter than `or`, so `a and b or c` means `(a and b) or c` | Parenthesise every mixed expression |
+| Unquoted string values | `http.request.method == POST` is fragile across versions | `http.request.method == "POST"` |
+
+The first one is the expensive mistake, because it fails loudly in the wrong direction. It does not return zero packets and make you investigate. It returns nearly all of them and quietly makes you believe your capture is full of traffic on unusual ports.
+
 ## Exploit Kit Detection
 
-Exploit kits follow predictable patterns:
+A word on timing before the patterns, because it changes how you should use this section. The exploit kit era peaked around 2015 and 2016. Angler and Nuclear disappeared in 2016, Rig limped on for years afterwards, and the business model that sustained them was undermined by the same thing that undermined everything else in this post: browsers stopped being easy. Flash is gone, Java in the browser is gone, and browser exploitation is now expensive enough that it is reserved for targets worth burning a chain on.
+
+What replaced it is cheaper and sits one layer up. Rather than exploiting the browser, the current pattern persuades the user to run the payload themselves: fake update prompts, fake CAPTCHA pages that instruct the visitor to paste a command into the Run dialog, and malvertising chains that end at a download rather than an exploit. The HTTP shape of the delivery chain is remarkably similar, a compromised or paid-for referrer, a gate that profiles the visitor, and a conditional payload. The exploitation step in the middle is what changed.
+
+So read the rest of this section as the structure of a staged web delivery chain, which is still exactly right, with the specific kit names as history. Exploit kits follow predictable patterns:
 
 1. **Initial Compromise**: User visits compromised legitimate site
 2. **Redirection**: Site redirects to exploit kit server
@@ -516,33 +684,35 @@ Additional exploit kit detection filters target specific behavioral patterns:
 http.request and ip.dst == [suspicious_ip]
 
 # Detect Base64 parameters in GET requests (common in RIG EK)
-http.request.method == GET and http.request.uri contains "=" and http.request.uri matches "[A-Za-z0-9+/]{20,}={0,2}"
+http.request.method == "GET" and http.request.uri contains "=" and http.request.uri matches "[A-Za-z0-9+/]{20,}={0,2}"
 
 # Find Flash or Java content delivery (legacy EK vectors)
 http.response and (http.content_type contains "application/x-shockwave-flash" or http.content_type contains "application/x-java")
 
 # Identify POST requests to gate scripts
-http.request.method == POST and (http.request.uri contains "gate.php" or http.request.uri contains "landing.php")
+http.request.method == "POST" and (http.request.uri contains "gate.php" or http.request.uri contains "landing.php")
 ```
 
 These filters help identify the characteristic communication patterns of different exploit kit families, from the Base64-encoded parameters favored by RIG exploit kit to the gate script patterns used by various families for victim processing.
 
-**Exploit Kit Family Signatures:**
+**Exploit Kit Family Signatures**, kept here as historical reference rather than as live indicators:
 ```bash
-# Angler EK
+# Angler EK (active through 2016)
 GET /landing?[random_params] HTTP/1.1
 
-# Nuclear EK  
+# Nuclear EK (active through 2016)  
 POST /gate.php HTTP/1.1
 Content-Type: application/x-www-form-urlencoded
 
-# RIG EK
+# RIG EK (long-running, largely displaced)
 GET /?[base64_encoded_params] HTTP/1.1
 ```
 
+The durable lesson from all three is the staging itself. One request establishes context, a second profiles the victim, and only the third delivers anything dangerous. Detections written against the shape of that sequence outlived every kit that implemented it, and they apply unchanged to a fake-update chain that never exploits anything.
+
 ## The HTTPS Challenge
 
-With increasing HTTPS adoption (65%+ of traffic), blue teams face new challenges:
+HTTPS is no longer a growing share of traffic, it is effectively all of it. Cloudflare Radar put encrypted traffic at roughly 95% of requests overall in the third quarter of 2026, and at about 98.9% once you exclude bots and look only at human traffic. The residual plaintext is mostly automated: scanners, old embedded clients, and software that never got updated. One practical consequence for a defender is that an interactive user session arriving over cleartext HTTP is now itself the anomaly, rather than the baseline this section was originally written against.
 
 ### With SSL/TLS Decryption
 - Full visibility into encrypted traffic
@@ -550,17 +720,78 @@ With increasing HTTPS adoption (65%+ of traffic), blue teams face new challenges
 - Potential privacy and performance concerns
 
 ### Without Decryption
-Limited to metadata analysis:
-- **IP Layer**: Destination IPs, geolocation, ASNs
-- **TCP Layer**: Port numbers and connection patterns
-- **Certificate Data**: Subject, issuer, organization details
-- **Application Layer**: Completely blind
 
-### TLS 1.3 Impact
-- Enforces Perfect Forward Secrecy
-- Encrypts server certificates
-- Requires real-time decryption (no post-capture analysis)
-- Eliminates some traditional detection methods
+Metadata only, and the amount of it shrinks with each protocol revision:
+
+| Layer | Visible | Still true under TLS 1.3 and ECH |
+|---|---|---|
+| IP | Destination address, geolocation, ASN | Yes, and it becomes your primary identifier |
+| TCP | Ports, connection timing, byte counts | Yes. Timing and volume are what beaconing detection actually runs on |
+| TLS handshake | Client fingerprint (JA3, JA4), version, SNI | Fingerprints yes. SNI only until ECH is in use |
+| Certificate | Subject, issuer, validity, organization | No. TLS 1.3 encrypts the certificate |
+| HTTP | URI, headers, body | No, and this was never visible under TLS |
+
+<div style={{ display: "flex", flexDirection: "column", alignItems: "center", margin: "2.5rem 0" }}>
+  <svg viewBox="0 0 640 275" style={{ width: "100%", maxWidth: "620px" }} role="img" aria-label="A matrix of what a passive network sensor can see across four eras: cleartext HTTP, TLS 1.2, TLS 1.3, and TLS 1.3 with Encrypted Client Hello. IP and port stay visible throughout. The hostname is visible as the Host header, then as SNI, until ECH hides it. The certificate is visible under TLS 1.2 and encrypted from TLS 1.3 onward. Client fingerprinting is available from TLS 1.2 onward. The URI, headers and body are visible only in cleartext HTTP.">
+    <text x="216" y="26" textAnchor="middle" fill="currentColor" fontSize="9.5" fontWeight="bold">HTTP</text>
+    <text x="336" y="26" textAnchor="middle" fill="currentColor" fontSize="9.5" fontWeight="bold">TLS 1.2</text>
+    <text x="456" y="26" textAnchor="middle" fill="currentColor" fontSize="9.5" fontWeight="bold">TLS 1.3</text>
+    <text x="576" y="26" textAnchor="middle" fill="currentColor" fontSize="9.5" fontWeight="bold">+ ECH</text>
+    <line x1="14" y1="34" x2="626" y2="34" stroke="currentColor" strokeWidth="1" opacity="0.25" />
+
+    <text x="150" y="56" textAnchor="end" fill="currentColor" fontSize="9.5">IP and port</text>
+    <rect x="160" y="42" width="112" height="22" rx="3" fill="#10b981" fillOpacity="0.16" /><text x="216" y="57" textAnchor="middle" fill="currentColor" fontSize="8.5">visible</text>
+    <rect x="280" y="42" width="112" height="22" rx="3" fill="#10b981" fillOpacity="0.16" /><text x="336" y="57" textAnchor="middle" fill="currentColor" fontSize="8.5">visible</text>
+    <rect x="400" y="42" width="112" height="22" rx="3" fill="#10b981" fillOpacity="0.16" /><text x="456" y="57" textAnchor="middle" fill="currentColor" fontSize="8.5">visible</text>
+    <rect x="520" y="42" width="112" height="22" rx="3" fill="#10b981" fillOpacity="0.16" /><text x="576" y="57" textAnchor="middle" fill="currentColor" fontSize="8.5">visible</text>
+
+    <text x="150" y="88" textAnchor="end" fill="currentColor" fontSize="9.5">hostname</text>
+    <rect x="160" y="74" width="112" height="22" rx="3" fill="#10b981" fillOpacity="0.16" /><text x="216" y="89" textAnchor="middle" fill="currentColor" fontSize="8.5">Host header</text>
+    <rect x="280" y="74" width="112" height="22" rx="3" fill="#10b981" fillOpacity="0.16" /><text x="336" y="89" textAnchor="middle" fill="currentColor" fontSize="8.5">SNI</text>
+    <rect x="400" y="74" width="112" height="22" rx="3" fill="#10b981" fillOpacity="0.16" /><text x="456" y="89" textAnchor="middle" fill="currentColor" fontSize="8.5">SNI</text>
+    <rect x="520" y="74" width="112" height="22" rx="3" fill="#ef4444" fillOpacity="0.16" /><text x="576" y="89" textAnchor="middle" fill="currentColor" fontSize="8.5">encrypted</text>
+
+    <text x="150" y="120" textAnchor="end" fill="currentColor" fontSize="9.5">certificate</text>
+    <rect x="160" y="106" width="112" height="22" rx="3" fill="currentColor" fillOpacity="0.04" /><text x="216" y="121" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.5">none</text>
+    <rect x="280" y="106" width="112" height="22" rx="3" fill="#10b981" fillOpacity="0.16" /><text x="336" y="121" textAnchor="middle" fill="currentColor" fontSize="8.5">visible</text>
+    <rect x="400" y="106" width="112" height="22" rx="3" fill="#ef4444" fillOpacity="0.16" /><text x="456" y="121" textAnchor="middle" fill="currentColor" fontSize="8.5">encrypted</text>
+    <rect x="520" y="106" width="112" height="22" rx="3" fill="#ef4444" fillOpacity="0.16" /><text x="576" y="121" textAnchor="middle" fill="currentColor" fontSize="8.5">encrypted</text>
+
+    <text x="150" y="152" textAnchor="end" fill="currentColor" fontSize="9.5">client fingerprint</text>
+    <rect x="160" y="138" width="112" height="22" rx="3" fill="currentColor" fillOpacity="0.04" /><text x="216" y="153" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.5">not applicable</text>
+    <rect x="280" y="138" width="112" height="22" rx="3" fill="#10b981" fillOpacity="0.16" /><text x="336" y="153" textAnchor="middle" fill="currentColor" fontSize="8.5">JA3</text>
+    <rect x="400" y="138" width="112" height="22" rx="3" fill="#10b981" fillOpacity="0.16" /><text x="456" y="153" textAnchor="middle" fill="currentColor" fontSize="8.5">JA3, JA4</text>
+    <rect x="520" y="138" width="112" height="22" rx="3" fill="#10b981" fillOpacity="0.16" /><text x="576" y="153" textAnchor="middle" fill="currentColor" fontSize="8.5">JA3, JA4</text>
+
+    <text x="150" y="184" textAnchor="end" fill="currentColor" fontSize="9.5">URI and headers</text>
+    <rect x="160" y="170" width="112" height="22" rx="3" fill="#10b981" fillOpacity="0.16" /><text x="216" y="185" textAnchor="middle" fill="currentColor" fontSize="8.5">visible</text>
+    <rect x="280" y="170" width="112" height="22" rx="3" fill="#ef4444" fillOpacity="0.16" /><text x="336" y="185" textAnchor="middle" fill="currentColor" fontSize="8.5">encrypted</text>
+    <rect x="400" y="170" width="112" height="22" rx="3" fill="#ef4444" fillOpacity="0.16" /><text x="456" y="185" textAnchor="middle" fill="currentColor" fontSize="8.5">encrypted</text>
+    <rect x="520" y="170" width="112" height="22" rx="3" fill="#ef4444" fillOpacity="0.16" /><text x="576" y="185" textAnchor="middle" fill="currentColor" fontSize="8.5">encrypted</text>
+
+    <text x="150" y="216" textAnchor="end" fill="currentColor" fontSize="9.5">body</text>
+    <rect x="160" y="202" width="112" height="22" rx="3" fill="#10b981" fillOpacity="0.16" /><text x="216" y="217" textAnchor="middle" fill="currentColor" fontSize="8.5">visible</text>
+    <rect x="280" y="202" width="112" height="22" rx="3" fill="#ef4444" fillOpacity="0.16" /><text x="336" y="217" textAnchor="middle" fill="currentColor" fontSize="8.5">encrypted</text>
+    <rect x="400" y="202" width="112" height="22" rx="3" fill="#ef4444" fillOpacity="0.16" /><text x="456" y="217" textAnchor="middle" fill="currentColor" fontSize="8.5">encrypted</text>
+    <rect x="520" y="202" width="112" height="22" rx="3" fill="#ef4444" fillOpacity="0.16" /><text x="576" y="217" textAnchor="middle" fill="currentColor" fontSize="8.5">encrypted</text>
+
+    <line x1="14" y1="236" x2="626" y2="236" stroke="currentColor" strokeWidth="1" opacity="0.18" />
+    <text x="320" y="258" textAnchor="middle" fill="currentColor" fontSize="9.5" opacity="0.7">the green column shrinks left to right, and the two rows that never move are where durable detection lives</text>
+  </svg>
+  <p style={{ fontSize: "0.85rem", opacity: 0.7, marginTop: "0.75rem" }}>Read it as a timeline rather than a menu of options, because you do not choose the column. Timing, volume and client fingerprints survive every step, which is why beaconing detection outlasted payload inspection.</p>
+</div>
+
+### TLS 1.3 and what it took away
+
+TLS 1.3 removed several things defenders had quietly come to depend on:
+
+| Change | What it cost you |
+|---|---|
+| Forward secrecy is mandatory | Holding the server's private key no longer lets you decrypt a capture after the fact. Decryption has to be inline, or key material has to be logged at the endpoint |
+| The server Certificate message is encrypted | Passive certificate inspection, which was one of the better metadata signals, is gone |
+| Fewer plaintext handshake fields | Less to fingerprint, which pushed everyone toward JA3 and then JA4 |
+
+Server Name Indication, the one remaining field that names the destination in plaintext, is on the same path. Encrypted Client Hello wraps the sensitive part of the ClientHello, including SNI, in a key published through DNS. It is deployed today by Cloudflare and enabled by default in Firefox, and where it is active a passive sensor sees a connection to an IP address with no hostname attached. Plan monitoring on the assumption that destination names will arrive from DNS and from endpoint telemetry rather than from the TLS handshake.
 
 ### Blue Team HTTPS Strategy
 
@@ -569,35 +800,41 @@ Comprehensive HTTPS monitoring requires different approaches depending on your d
 Without SSL/TLS decryption, you're limited to metadata analysis but can still gain valuable intelligence through Wireshark filters:
 
 ```
-# Monitor SSL/TLS handshake anomalies
-ssl.handshake.type == 1 and ssl.handshake.random
+# Note the protocol name: Wireshark renamed the "ssl" dissector to
+# "tls" in version 3.0. Filters written as "ssl." stopped working.
 
-# Detect certificate validation failures
-ssl.alert.description
+# Monitor TLS handshake anomalies (type 1 is the Client Hello)
+tls.handshake.type == 1 and tls.handshake.random
 
-# Identify unusual SSL/TLS connection patterns (potential C2 beaconing)
-ssl and frame.time_delta > 55 and frame.time_delta < 65
+# Detect alerts, which include certificate validation failures
+tls.alert_message.desc
 
-# Find connections to suspicious ports with SSL
-ssl and tcp.port != 443 and tcp.port != 993 and tcp.port != 995
+# Identify regular TLS connection timing (potential C2 beaconing)
+tls and frame.time_delta > 55 and frame.time_delta < 65
+
+# Find TLS on unexpected ports
+tls and !(tcp.port == 443) and !(tcp.port == 993) and !(tcp.port == 995)
 ```
 
-The first filter captures SSL handshake initiation packets, which can help identify connection patterns and timing. The second filter identifies SSL alert messages that often indicate certificate validation failures or other TLS-related errors. The third filter identifies SSL connections with consistent timing patterns that might indicate automated beaconing behavior. The fourth filter finds SSL connections on non-standard ports, which could indicate malware using SSL for command and control on unusual ports.
+The first filter captures Client Hello packets, which is where client fingerprinting starts. The second surfaces TLS alerts, which include certificate validation failures. The third looks for the regular inter-packet timing that beaconing produces. The fourth finds TLS on ports where you did not expect it.
 
-JA3/JA4 fingerprinting provides powerful capabilities for identifying malware families through SSL client fingerprints, even when you can't decrypt the traffic content:
+JA3 and JA4 fingerprinting identify client software from the shape of the Client Hello, which works even when the content is encrypted. Wireshark computes both for you, so you can filter on the fingerprint itself rather than on the fields that feed it. `tls.handshake.ja3` has been available since Wireshark 3.6, and `tls.handshake.ja4` since 4.2:
 
 ```
-# Capture SSL client hello for JA3 analysis
-ssl.handshake.type == 1 and ssl.handshake.ciphersuite
+# The computed fingerprints, as filterable fields
+tls.handshake.ja3 == "a0e9f5efa3abe5b1f1d1b4b2d2e4a0f3"
+tls.handshake.ja4 contains "t13d"
 
-# Identify unusual SSL client configurations
-ssl.handshake.type == 1 and ssl.handshake.extensions
+# Everything that produced a fingerprint, for baselining
+tls.handshake.ja3 or tls.handshake.ja4
 
-# Monitor for specific malware SSL fingerprints
-ssl.handshake.type == 1 and frame contains [known_ja3_hash]
+# The raw inputs, if you want to see why two clients differ
+tls.handshake.type == 1 and tls.handshake.ciphersuite
 ```
 
-These filters capture the SSL client hello messages that contain the information needed to generate JA3 fingerprints, which can then be compared against databases of known malware SSL fingerprints for threat identification.
+The fingerprint is a hash computed from handshake fields, so it exists nowhere in the packet bytes. Searching the frame for a known JA3 string will never match, which is a common and silent mistake: use the field, not a byte search.
+
+JA4 is worth preferring where you have it. JA3 hashes the cipher list in the order the client sent it, and once Chrome began randomising extension order in 2023 a single browser build started producing many JA3 values, which broke a great deal of existing JA3 tooling. JA4 sorts before hashing specifically to survive that, and its output is readable rather than opaque: a JA4 beginning `t13d` tells you TLS 1.3 over TCP with a domain SNI before you look anything up.
 
 **Certificate Transparency Monitoring:**
 ```python

@@ -61,6 +61,47 @@ Request.PhysicalPath = C:\inetpub\wwwroot\app\page.aspx
 
 Those values have to stay consistent with each other, with what the kernel decided, and with what the filesystem will do. Keeping them consistent is a whole-stack invariant that no single layer owns. NemesIIS breaks it twice.
 
+<div style={{ display: "flex", flexDirection: "column", alignItems: "center", margin: "2.5rem 0" }}>
+  <svg viewBox="0 0 640 290" style={{ width: "100%", maxWidth: "620px" }} role="img" aria-label="Five layers parse the same IIS request URL in sequence: HTTP.sys in the kernel, the IIS native pipeline, aspnet_filter.dll, System.Web and System.IO. Each keeps its own view of the same bytes. NemesIIS exploits the gap between aspnet_filter.dll and System.Web with gadget B, and the gap between System.Web and System.IO with gadget A.">
+    <text x="265" y="16" textAnchor="middle" fill="currentColor" fontSize="10.5" fontFamily="monospace" opacity="0.8">GET /app/page.aspx/extra?x=1</text>
+    <line x1="265" y1="22" x2="265" y2="36" stroke="currentColor" strokeWidth="1" opacity="0.35" />
+    <polygon points="261,36 269,36 265,44" fill="currentColor" opacity="0.35" />
+
+    <rect x="70" y="44" width="390" height="34" rx="4" fill="currentColor" fillOpacity="0.03" stroke="currentColor" strokeOpacity="0.22" />
+    <text x="82" y="60" fill="currentColor" fontSize="11" fontWeight="bold">HTTP.sys</text>
+    <text x="82" y="72" fill="currentColor" fontSize="8.5" opacity="0.6">kernel driver: validates the raw URL and enforces the length limits</text>
+    <line x1="265" y1="78" x2="265" y2="84" stroke="currentColor" strokeWidth="1" opacity="0.35" />
+    <polygon points="261,84 269,84 265,92" fill="currentColor" opacity="0.35" />
+
+    <rect x="70" y="92" width="390" height="34" rx="4" fill="currentColor" fillOpacity="0.03" stroke="currentColor" strokeOpacity="0.22" />
+    <text x="82" y="108" fill="currentColor" fontSize="11" fontWeight="bold">IIS native pipeline</text>
+    <text x="82" y="120" fill="currentColor" fontSize="8.5" opacity="0.6">maps the URL to a site and a handler, applies rewrite rules</text>
+    <line x1="265" y1="126" x2="265" y2="132" stroke="currentColor" strokeWidth="1" opacity="0.35" />
+    <polygon points="261,132 269,132 265,140" fill="currentColor" opacity="0.35" />
+
+    <rect x="70" y="140" width="390" height="34" rx="4" fill="currentColor" fillOpacity="0.03" stroke="currentColor" strokeOpacity="0.22" />
+    <text x="82" y="156" fill="currentColor" fontSize="11" fontWeight="bold">aspnet_filter.dll</text>
+    <text x="82" y="168" fill="currentColor" fontSize="8.5" opacity="0.6">strips the cookieless token, then re-normalises inside iisutil.dll</text>
+    <line x1="265" y1="174" x2="265" y2="180" stroke="currentColor" strokeWidth="1" opacity="0.35" />
+    <polygon points="261,180 269,180 265,188" fill="currentColor" opacity="0.35" />
+    <line x1="462" y1="181" x2="474" y2="181" stroke="#ef4444" strokeWidth="1" strokeDasharray="3 2" />
+    <text x="478" y="184" fill="#ef4444" fontSize="9">gadget B splits here</text>
+
+    <rect x="70" y="188" width="390" height="34" rx="4" fill="currentColor" fillOpacity="0.03" stroke="currentColor" strokeOpacity="0.22" />
+    <text x="82" y="204" fill="currentColor" fontSize="11" fontWeight="bold">System.Web</text>
+    <text x="82" y="216" fill="currentColor" fontSize="8.5" opacity="0.6">Request.Path, Request.FilePath, Request.PathInfo, Request.PhysicalPath</text>
+    <line x1="265" y1="222" x2="265" y2="228" stroke="currentColor" strokeWidth="1" opacity="0.35" />
+    <polygon points="261,228 269,228 265,236" fill="currentColor" opacity="0.35" />
+    <line x1="462" y1="229" x2="474" y2="229" stroke="#ef4444" strokeWidth="1" strokeDasharray="3 2" />
+    <text x="478" y="232" fill="#ef4444" fontSize="9">gadget A collapses here</text>
+
+    <rect x="70" y="236" width="390" height="34" rx="4" fill="currentColor" fillOpacity="0.03" stroke="currentColor" strokeOpacity="0.22" />
+    <text x="82" y="252" fill="currentColor" fontSize="11" fontWeight="bold">System.IO</text>
+    <text x="82" y="264" fill="currentColor" fontSize="8.5" opacity="0.6">LegacyNormalizePath, and then the filesystem itself</text>
+  </svg>
+  <p style={{ fontSize: "0.85rem", opacity: 0.7, marginTop: "0.75rem" }}>One URL, five parsers, five views. Each layer is internally consistent. The vulnerability lives in the gaps, which belong to no component and appear in no component&rsquo;s test suite.</p>
+</div>
+
 ### Why the combination is so dangerous
 
 Separately, these two classes are limited. A path confusion bug gets you *a file you should not have reached*, which on a hardened server is often nothing useful. A codegen injection bug needs you to already control a filename, which you normally do not.
@@ -123,15 +164,39 @@ ASP.NET does have a guard for exactly this, `System.Web.Util.FileUtil.IsSuspicio
 
 The problem is the fallback. When the path is longer than 259 characters, or contains a colon past position 2, the function abandons `GetFullPath` and uses a hand-rolled check instead. The hand-rolled check searches for the literal string `"\.."` and nothing else. It has no idea `...` is interesting:
 
-```text
-IsSuspiciousPhysicalPath(path)
+<div style={{ display: "flex", flexDirection: "column", alignItems: "center", margin: "2.5rem 0" }}>
+  <svg viewBox="0 0 640 260" style={{ width: "100%", maxWidth: "620px" }} role="img" aria-label="IsSuspiciousPhysicalPath branches two ways. When the path is 259 characters or shorter and holds no stray colon, it compares the path against Path.GetFullPath and rejects any mismatch, which is sound. When the path is longer than 259 characters or holds a colon past index 2, it scans for the literal backslash dot dot only, which is blind to a three-dot segment. Gadget B smuggles the colon that forces the second branch.">
+    <rect x="195" y="10" width="250" height="30" rx="4" fill="currentColor" fillOpacity="0.05" stroke="currentColor" strokeOpacity="0.3" />
+    <text x="320" y="30" textAnchor="middle" fill="currentColor" fontSize="11" fontFamily="monospace">IsSuspiciousPhysicalPath(path)</text>
+    <line x1="320" y1="40" x2="320" y2="58" stroke="currentColor" strokeWidth="1" opacity="0.35" />
+    <line x1="150" y1="58" x2="490" y2="58" stroke="currentColor" strokeWidth="1" opacity="0.35" />
+    <line x1="150" y1="58" x2="150" y2="70" stroke="currentColor" strokeWidth="1" opacity="0.35" />
+    <polygon points="146,70 154,70 150,78" fill="currentColor" opacity="0.35" />
+    <line x1="490" y1="58" x2="490" y2="70" stroke="currentColor" strokeWidth="1" opacity="0.35" />
+    <polygon points="486,70 494,70 490,78" fill="currentColor" opacity="0.35" />
 
-  length <= 259  and  no stray colon
-      -> compare path against Path.GetFullPath(path), reject on mismatch   [sound]
+    <rect x="30" y="78" width="240" height="106" rx="4" fill="#10b981" fillOpacity="0.07" stroke="#10b981" strokeOpacity="0.55" />
+    <text x="42" y="98" fill="currentColor" fontSize="10">259 characters or shorter,</text>
+    <text x="42" y="112" fill="currentColor" fontSize="10">and no stray colon</text>
+    <text x="42" y="134" fill="currentColor" fontSize="9" fontFamily="monospace" opacity="0.7">compare with Path.GetFullPath</text>
+    <text x="42" y="148" fill="currentColor" fontSize="9" fontFamily="monospace" opacity="0.7">reject on any mismatch</text>
+    <text x="42" y="172" fill="#10b981" fontSize="10.5" fontWeight="bold">sound</text>
+    <text x="90" y="172" fill="currentColor" fontSize="9" opacity="0.6">catches every encoding</text>
 
-  length  > 259  or  path.IndexOf(':', 2) > 0
-      -> scan for the literal "\.." only                                   [blind to "\...\"]
-```
+    <rect x="370" y="78" width="240" height="106" rx="4" fill="#ef4444" fillOpacity="0.07" stroke="#ef4444" strokeOpacity="0.55" />
+    <text x="382" y="98" fill="currentColor" fontSize="10">longer than 259 characters,</text>
+    <text x="382" y="112" fill="currentColor" fontSize="10">or a colon past index 2</text>
+    <text x="382" y="134" fill="currentColor" fontSize="9" fontFamily="monospace" opacity="0.7">scan for the literal "\.." only</text>
+    <text x="382" y="148" fill="currentColor" fontSize="9" fontFamily="monospace" opacity="0.7">"\...\" is not that string</text>
+    <text x="382" y="172" fill="#ef4444" fontSize="10.5" fontWeight="bold">blind</text>
+    <text x="428" y="172" fill="currentColor" fontSize="9" opacity="0.6">the traversal walks through</text>
+
+    <line x1="490" y1="214" x2="490" y2="190" stroke="#ef4444" strokeWidth="1" strokeDasharray="3 2" opacity="0.8" />
+    <polygon points="486,190 494,190 490,184" fill="#ef4444" opacity="0.8" />
+    <text x="490" y="230" textAnchor="middle" fill="#ef4444" fontSize="9.5">gadget B smuggles the colon that forces this branch</text>
+  </svg>
+  <p style={{ fontSize: "0.85rem", opacity: 0.7, marginTop: "0.75rem" }}>The fallback exists because <code>GetFullPath</code> cannot be relied on for long or colon-bearing paths. Gadget B makes any path colon-bearing, so the attacker chooses which branch runs.</p>
+</div>
 
 So the traversal primitive is: **make the path longer than 259 characters, then put the `\...\` segments after the padding.** The function recurses on prefixes, so the padding has to come first, otherwise a shorter prefix drops back under the limit and gets the sound check.
 
@@ -172,6 +237,79 @@ if (action == ACTION_BACKUP) {
 5. The path and query split is taken at index 3, which is now wrong by two.
 
 The normalisation itself is correct. The *split* is taken at a stale offset, so IIS reports path `/?q` and query `=1`. Part of the query string has become part of the path, after `HTTP.sys` finished validating it as a query string.
+
+<div style={{ display: "flex", flexDirection: "column", alignItems: "center", margin: "2.5rem 0" }}>
+  <svg viewBox="0 0 640 350" style={{ width: "100%", maxWidth: "620px" }} role="img" aria-label="A four-step trace of the output buffer while iisutil.dll normalises slash a slash dot dot question mark q equals 1. Step one emits slash a slash and dst sits at index 3. Step two reaches the question mark and records savedQuery as 3. Step three resolves the pending backup, rewinding dst to 1 while savedQuery stays at 3. Step four writes the query text, giving the buffer slash question mark q equals 1, and the path and query split is taken at index 3, which is now two characters wrong.">
+    <text x="320" y="14" textAnchor="middle" fill="currentColor" fontSize="10.5" fontFamily="monospace" opacity="0.8">GET /a/..?q=1</text>
+
+    <text x="229" y="38" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.45">0</text>
+    <text x="257" y="38" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.45">1</text>
+    <text x="285" y="38" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.45">2</text>
+    <text x="313" y="38" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.45">3</text>
+    <text x="341" y="38" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.45">4</text>
+    <text x="369" y="38" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.45">5</text>
+
+    <text x="205" y="73" textAnchor="end" fill="currentColor" fontSize="10">1. emit /a/</text>
+    <rect x="215" y="56" width="28" height="26" fill="currentColor" fillOpacity="0.05" stroke="currentColor" strokeOpacity="0.3" />
+    <rect x="243" y="56" width="28" height="26" fill="currentColor" fillOpacity="0.05" stroke="currentColor" strokeOpacity="0.3" />
+    <rect x="271" y="56" width="28" height="26" fill="currentColor" fillOpacity="0.05" stroke="currentColor" strokeOpacity="0.3" />
+    <rect x="299" y="56" width="28" height="26" fill="none" stroke="currentColor" strokeOpacity="0.12" strokeDasharray="2 2" />
+    <rect x="327" y="56" width="28" height="26" fill="none" stroke="currentColor" strokeOpacity="0.12" strokeDasharray="2 2" />
+    <rect x="355" y="56" width="28" height="26" fill="none" stroke="currentColor" strokeOpacity="0.12" strokeDasharray="2 2" />
+    <text x="229" y="74" textAnchor="middle" fill="currentColor" fontSize="12" fontFamily="monospace">/</text>
+    <text x="257" y="74" textAnchor="middle" fill="currentColor" fontSize="12" fontFamily="monospace">a</text>
+    <text x="285" y="74" textAnchor="middle" fill="currentColor" fontSize="12" fontFamily="monospace">/</text>
+    <polygon points="294,90 304,90 299,83" fill="#0ea5e9" />
+    <text x="299" y="102" textAnchor="middle" fill="#0ea5e9" fontSize="8.5">dst</text>
+
+    <text x="205" y="141" textAnchor="end" fill="currentColor" fontSize="10">2. reach the ?</text>
+    <polygon points="294,116 304,116 299,123" fill="#f59e0b" />
+    <text x="299" y="112" textAnchor="middle" fill="#f59e0b" fontSize="8.5">savedQuery</text>
+    <rect x="215" y="124" width="28" height="26" fill="currentColor" fillOpacity="0.05" stroke="currentColor" strokeOpacity="0.3" />
+    <rect x="243" y="124" width="28" height="26" fill="currentColor" fillOpacity="0.05" stroke="currentColor" strokeOpacity="0.3" />
+    <rect x="271" y="124" width="28" height="26" fill="currentColor" fillOpacity="0.05" stroke="currentColor" strokeOpacity="0.3" />
+    <rect x="299" y="124" width="28" height="26" fill="none" stroke="currentColor" strokeOpacity="0.12" strokeDasharray="2 2" />
+    <rect x="327" y="124" width="28" height="26" fill="none" stroke="currentColor" strokeOpacity="0.12" strokeDasharray="2 2" />
+    <rect x="355" y="124" width="28" height="26" fill="none" stroke="currentColor" strokeOpacity="0.12" strokeDasharray="2 2" />
+    <text x="229" y="142" textAnchor="middle" fill="currentColor" fontSize="12" fontFamily="monospace">/</text>
+    <text x="257" y="142" textAnchor="middle" fill="currentColor" fontSize="12" fontFamily="monospace">a</text>
+    <text x="285" y="142" textAnchor="middle" fill="currentColor" fontSize="12" fontFamily="monospace">/</text>
+    <polygon points="294,158 304,158 299,151" fill="#0ea5e9" />
+    <text x="299" y="170" textAnchor="middle" fill="#0ea5e9" fontSize="8.5">dst</text>
+
+    <text x="205" y="209" textAnchor="end" fill="currentColor" fontSize="10">3. resolve the backup</text>
+    <polygon points="294,184 304,184 299,191" fill="#f59e0b" />
+    <text x="299" y="180" textAnchor="middle" fill="#f59e0b" fontSize="8.5">savedQuery, unmoved</text>
+    <rect x="215" y="192" width="28" height="26" fill="currentColor" fillOpacity="0.05" stroke="currentColor" strokeOpacity="0.3" />
+    <rect x="243" y="192" width="28" height="26" fill="none" stroke="currentColor" strokeOpacity="0.12" strokeDasharray="2 2" />
+    <rect x="271" y="192" width="28" height="26" fill="none" stroke="currentColor" strokeOpacity="0.12" strokeDasharray="2 2" />
+    <rect x="299" y="192" width="28" height="26" fill="none" stroke="currentColor" strokeOpacity="0.12" strokeDasharray="2 2" />
+    <rect x="327" y="192" width="28" height="26" fill="none" stroke="currentColor" strokeOpacity="0.12" strokeDasharray="2 2" />
+    <rect x="355" y="192" width="28" height="26" fill="none" stroke="currentColor" strokeOpacity="0.12" strokeDasharray="2 2" />
+    <text x="229" y="210" textAnchor="middle" fill="currentColor" fontSize="12" fontFamily="monospace">/</text>
+    <polygon points="238,226 248,226 243,219" fill="#0ea5e9" />
+    <text x="243" y="238" textAnchor="middle" fill="#0ea5e9" fontSize="8.5">dst</text>
+
+    <text x="205" y="277" textAnchor="end" fill="currentColor" fontSize="10">4. write the query</text>
+    <rect x="215" y="260" width="28" height="26" fill="currentColor" fillOpacity="0.05" stroke="currentColor" strokeOpacity="0.3" />
+    <rect x="243" y="260" width="28" height="26" fill="currentColor" fillOpacity="0.05" stroke="currentColor" strokeOpacity="0.3" />
+    <rect x="271" y="260" width="28" height="26" fill="currentColor" fillOpacity="0.05" stroke="currentColor" strokeOpacity="0.3" />
+    <rect x="299" y="260" width="28" height="26" fill="currentColor" fillOpacity="0.05" stroke="currentColor" strokeOpacity="0.3" />
+    <rect x="327" y="260" width="28" height="26" fill="currentColor" fillOpacity="0.05" stroke="currentColor" strokeOpacity="0.3" />
+    <text x="229" y="278" textAnchor="middle" fill="currentColor" fontSize="12" fontFamily="monospace">/</text>
+    <text x="257" y="278" textAnchor="middle" fill="currentColor" fontSize="12" fontFamily="monospace">?</text>
+    <text x="285" y="278" textAnchor="middle" fill="currentColor" fontSize="12" fontFamily="monospace">q</text>
+    <text x="313" y="278" textAnchor="middle" fill="currentColor" fontSize="12" fontFamily="monospace">=</text>
+    <text x="341" y="278" textAnchor="middle" fill="currentColor" fontSize="12" fontFamily="monospace">1</text>
+    <line x1="299" y1="252" x2="299" y2="294" stroke="#ef4444" strokeWidth="1.6" />
+    <text x="299" y="308" textAnchor="middle" fill="#ef4444" fontSize="9">split taken at 3</text>
+
+    <text x="400" y="270" fill="currentColor" fontSize="9.5" opacity="0.75">IIS reports</text>
+    <text x="400" y="284" fill="currentColor" fontSize="10" fontFamily="monospace">path  = /?q</text>
+    <text x="400" y="298" fill="currentColor" fontSize="10" fontFamily="monospace">query = =1</text>
+  </svg>
+  <p style={{ fontSize: "0.85rem", opacity: 0.7, marginTop: "0.75rem" }}>The normalisation itself is right. The index that decides where the path ends was recorded two steps earlier and is never revisited, so query bytes become path bytes after <code>HTTP.sys</code> has finished validating them as query.</p>
+</div>
 
 That is a general-purpose smuggling primitive, and two things get smuggled with it.
 
@@ -341,6 +479,67 @@ Read left to right, every segment is one of the three gadgets:
 
 Traversal depth is the only parameter that needs tuning, and it is just the folder depth of the site: 2 for the default IIS site, 4 for WSUS.
 
+<div style={{ display: "flex", flexDirection: "column", alignItems: "center", margin: "2.5rem 0" }}>
+  <svg viewBox="0 0 640 370" style={{ width: "100%", maxWidth: "620px" }} role="img" aria-label="The single GET request drawn as one bar divided into eight coloured segments, each belonging to gadget A, B or C. The three gadgets feed into one outcome: ASP.NET compiles a Windows-shipped Visual Basic page with attacker statements in its generated source, the Shared Sub New type initializer runs during CreateInstance before the exception propagates, and the result is code execution as the application pool identity.">
+    <text x="320" y="14" textAnchor="middle" fill="currentColor" fontSize="9.5" opacity="0.6">one GET request, read left to right</text>
+    <rect x="20" y="22" width="60" height="26" fill="#f59e0b" fillOpacity="0.18" stroke="#f59e0b" strokeOpacity="0.6" />
+    <rect x="80" y="22" width="20" height="26" fill="#f59e0b" fillOpacity="0.18" stroke="#f59e0b" strokeOpacity="0.6" />
+    <rect x="100" y="22" width="50" height="26" fill="#a855f7" fillOpacity="0.18" stroke="#a855f7" strokeOpacity="0.6" />
+    <rect x="150" y="22" width="150" height="26" fill="#a855f7" fillOpacity="0.18" stroke="#a855f7" strokeOpacity="0.6" />
+    <rect x="300" y="22" width="20" height="26" fill="#a855f7" fillOpacity="0.18" stroke="#a855f7" strokeOpacity="0.6" />
+    <rect x="320" y="22" width="90" height="26" fill="#0ea5e9" fillOpacity="0.18" stroke="#0ea5e9" strokeOpacity="0.6" />
+    <rect x="410" y="22" width="130" height="26" fill="#0ea5e9" fillOpacity="0.18" stroke="#0ea5e9" strokeOpacity="0.6" />
+    <rect x="540" y="22" width="80" height="26" fill="#f59e0b" fillOpacity="0.18" stroke="#f59e0b" strokeOpacity="0.6" />
+    <text x="50" y="39" textAnchor="middle" fill="currentColor" fontSize="9.5" fontWeight="bold">B</text>
+    <text x="90" y="39" textAnchor="middle" fill="currentColor" fontSize="9.5" fontWeight="bold">B</text>
+    <text x="125" y="39" textAnchor="middle" fill="currentColor" fontSize="9.5" fontWeight="bold">C</text>
+    <text x="225" y="39" textAnchor="middle" fill="currentColor" fontSize="9.5" fontWeight="bold">C</text>
+    <text x="310" y="39" textAnchor="middle" fill="currentColor" fontSize="9.5" fontWeight="bold">C</text>
+    <text x="365" y="39" textAnchor="middle" fill="currentColor" fontSize="9.5" fontWeight="bold">A</text>
+    <text x="475" y="39" textAnchor="middle" fill="currentColor" fontSize="9.5" fontWeight="bold">A</text>
+    <text x="580" y="39" textAnchor="middle" fill="currentColor" fontSize="9.5" fontWeight="bold">B</text>
+
+    <rect x="20" y="76" width="188" height="74" rx="4" fill="#0ea5e9" fillOpacity="0.06" stroke="#0ea5e9" strokeOpacity="0.5" />
+    <text x="32" y="94" fill="currentColor" fontSize="10.5" fontWeight="bold">A: three dots are two</text>
+    <text x="32" y="112" fill="currentColor" fontSize="8.5" opacity="0.65">reaches a Visual Basic page that</text>
+    <text x="32" y="124" fill="currentColor" fontSize="8.5" opacity="0.65">Windows itself ships, outside the</text>
+    <text x="32" y="136" fill="currentColor" fontSize="8.5" opacity="0.65">web root, so nothing is uploaded</text>
+
+    <rect x="226" y="76" width="188" height="74" rx="4" fill="#f59e0b" fillOpacity="0.06" stroke="#f59e0b" strokeOpacity="0.5" />
+    <text x="238" y="94" fill="currentColor" fontSize="10.5" fontWeight="bold">B: the stale split</text>
+    <text x="238" y="112" fill="currentColor" fontSize="8.5" opacity="0.65">smuggles the colon and the back-</text>
+    <text x="238" y="124" fill="currentColor" fontSize="8.5" opacity="0.65">slashes past the validator, and</text>
+    <text x="238" y="136" fill="currentColor" fontSize="8.5" opacity="0.65">defeats the maxUrlLength budget</text>
+
+    <rect x="432" y="76" width="188" height="74" rx="4" fill="#a855f7" fillOpacity="0.06" stroke="#a855f7" strokeOpacity="0.5" />
+    <text x="444" y="94" fill="currentColor" fontSize="10.5" fontWeight="bold">C: filename as statement</text>
+    <text x="444" y="112" fill="currentColor" fontSize="8.5" opacity="0.65">closes the #ExternalSource pragma</text>
+    <text x="444" y="124" fill="currentColor" fontSize="8.5" opacity="0.65">and writes the rest of the path</text>
+    <text x="444" y="136" fill="currentColor" fontSize="8.5" opacity="0.65">into the generated source</text>
+
+    <line x1="114" y1="150" x2="114" y2="176" stroke="currentColor" strokeWidth="1" opacity="0.3" />
+    <line x1="114" y1="176" x2="526" y2="176" stroke="currentColor" strokeWidth="1" opacity="0.3" />
+    <line x1="320" y1="150" x2="320" y2="176" stroke="currentColor" strokeWidth="1" opacity="0.3" />
+    <line x1="526" y1="150" x2="526" y2="176" stroke="currentColor" strokeWidth="1" opacity="0.3" />
+    <line x1="320" y1="176" x2="320" y2="192" stroke="currentColor" strokeWidth="1" opacity="0.3" />
+    <polygon points="316,192 324,192 320,200" fill="currentColor" opacity="0.3" />
+
+    <rect x="110" y="200" width="420" height="36" rx="4" fill="currentColor" fillOpacity="0.04" stroke="currentColor" strokeOpacity="0.28" />
+    <text x="320" y="222" textAnchor="middle" fill="currentColor" fontSize="10.5">the carrier page compiles with attacker statements in its source</text>
+    <line x1="320" y1="236" x2="320" y2="250" stroke="currentColor" strokeWidth="1" opacity="0.3" />
+    <polygon points="316,250 324,250 320,258" fill="currentColor" opacity="0.3" />
+
+    <rect x="110" y="258" width="420" height="36" rx="4" fill="currentColor" fillOpacity="0.04" stroke="currentColor" strokeOpacity="0.28" />
+    <text x="320" y="280" textAnchor="middle" fill="currentColor" fontSize="10.5">Shared Sub New runs on CreateInstance, before the exception</text>
+    <line x1="320" y1="294" x2="320" y2="308" stroke="currentColor" strokeWidth="1" opacity="0.3" />
+    <polygon points="316,308 324,308 320,316" fill="currentColor" opacity="0.3" />
+
+    <rect x="110" y="316" width="420" height="36" rx="4" fill="#ef4444" fillOpacity="0.1" stroke="#ef4444" strokeOpacity="0.6" />
+    <text x="320" y="338" textAnchor="middle" fill="currentColor" fontSize="10.5" fontWeight="bold">code execution as the application pool identity</text>
+  </svg>
+  <p style={{ fontSize: "0.85rem", opacity: 0.7, marginTop: "0.75rem" }}>Three independent weaknesses, interleaved in one request. None of them reaches code execution alone, and each covers for what the others lack.</p>
+</div>
+
 ### What happened next
 
 The timeline is the part worth internalising if you set patch windows for a living.
@@ -378,6 +577,62 @@ The campaign runs on two components, a loader and the worm proper:
 4. On a fresh host it exploits, downloads and runs the loader again using PowerShell with a `certutil` fallback, and the cycle repeats.
 5. Persistence is two SYSTEM scheduled tasks, **`WinDefUpd`** (every 30 minutes) and **`WinDefUpdBoot`** (at logon).
 6. It reports hostnames to `x.trustx[.]cc/iispost.php` with the user agent `autohunt/1.0`.
+
+<div style={{ display: "flex", flexDirection: "column", alignItems: "center", margin: "2.5rem 0" }}>
+  <svg viewBox="0 0 640 330" style={{ width: "100%", maxWidth: "620px" }} role="img" aria-label="The NemesIIS Autohunt loop. Exploitation of w3wp.exe runs the loader, the loader installs SYSTEM scheduled tasks and Defender exclusions, the worm pulls country address ranges from IPdeny, fingerprints hosts for IIS and ASP.NET headers, exploits a new host with PowerShell and a certutil fallback, and the cycle repeats. The worm also reports hostnames to x.trustx.cc slash iispost.php with the user agent autohunt slash 1.0.">
+    <rect x="20" y="30" width="170" height="44" rx="4" fill="#ef4444" fillOpacity="0.08" stroke="#ef4444" strokeOpacity="0.5" />
+    <text x="105" y="50" textAnchor="middle" fill="currentColor" fontSize="10.5" fontWeight="bold">w3wp.exe exploited</text>
+    <text x="105" y="64" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">CVE-2026-142748</text>
+    <line x1="190" y1="52" x2="227" y2="52" stroke="currentColor" strokeWidth="1" opacity="0.35" />
+    <polygon points="227,48 227,56 235,52" fill="currentColor" opacity="0.35" />
+
+    <rect x="235" y="30" width="170" height="44" rx="4" fill="currentColor" fillOpacity="0.04" stroke="currentColor" strokeOpacity="0.28" />
+    <text x="320" y="50" textAnchor="middle" fill="currentColor" fontSize="10.5" fontWeight="bold">loader runs</text>
+    <text x="320" y="64" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">iis.exe, dllhost.exe, dll.exe</text>
+    <line x1="405" y1="52" x2="442" y2="52" stroke="currentColor" strokeWidth="1" opacity="0.35" />
+    <polygon points="442,48 442,56 450,52" fill="currentColor" opacity="0.35" />
+
+    <rect x="450" y="30" width="170" height="44" rx="4" fill="currentColor" fillOpacity="0.04" stroke="currentColor" strokeOpacity="0.28" />
+    <text x="535" y="50" textAnchor="middle" fill="currentColor" fontSize="10.5" fontWeight="bold">persistence installed</text>
+    <text x="535" y="64" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">WinDefUpd, WinDefUpdBoot, exclusions</text>
+    <line x1="535" y1="74" x2="535" y2="122" stroke="currentColor" strokeWidth="1" opacity="0.35" />
+    <polygon points="531,122 539,122 535,130" fill="currentColor" opacity="0.35" />
+
+    <rect x="450" y="130" width="170" height="44" rx="4" fill="currentColor" fillOpacity="0.04" stroke="currentColor" strokeOpacity="0.28" />
+    <text x="535" y="150" textAnchor="middle" fill="currentColor" fontSize="10.5" fontWeight="bold">worm launched</text>
+    <text x="535" y="164" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">NemesIIS Autohunt</text>
+    <line x1="450" y1="152" x2="413" y2="152" stroke="currentColor" strokeWidth="1" opacity="0.35" />
+    <polygon points="413,148 413,156 405,152" fill="currentColor" opacity="0.35" />
+
+    <rect x="235" y="130" width="170" height="44" rx="4" fill="currentColor" fillOpacity="0.04" stroke="currentColor" strokeOpacity="0.28" />
+    <text x="320" y="150" textAnchor="middle" fill="currentColor" fontSize="10.5" fontWeight="bold">targets selected</text>
+    <text x="320" y="164" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">IPdeny country ranges, 34 of 74</text>
+    <line x1="235" y1="152" x2="198" y2="152" stroke="currentColor" strokeWidth="1" opacity="0.35" />
+    <polygon points="198,148 198,156 190,152" fill="currentColor" opacity="0.35" />
+
+    <rect x="20" y="130" width="170" height="44" rx="4" fill="currentColor" fillOpacity="0.04" stroke="currentColor" strokeOpacity="0.28" />
+    <text x="105" y="150" textAnchor="middle" fill="currentColor" fontSize="10.5" fontWeight="bold">hosts fingerprinted</text>
+    <text x="105" y="164" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">IIS and ASP.NET response headers</text>
+    <line x1="105" y1="174" x2="105" y2="222" stroke="currentColor" strokeWidth="1" opacity="0.35" />
+    <polygon points="101,222 109,222 105,230" fill="currentColor" opacity="0.35" />
+
+    <rect x="20" y="230" width="170" height="44" rx="4" fill="#ef4444" fillOpacity="0.08" stroke="#ef4444" strokeOpacity="0.5" />
+    <text x="105" y="250" textAnchor="middle" fill="currentColor" fontSize="10.5" fontWeight="bold">new host exploited</text>
+    <text x="105" y="264" textAnchor="middle" fill="currentColor" fontSize="8.5" opacity="0.65">PowerShell, certutil fallback</text>
+
+    <path d="M 20 252 L 8 252 L 8 52 L 20 52" fill="none" stroke="currentColor" strokeWidth="1" strokeDasharray="4 3" opacity="0.4" />
+    <polygon points="20,48 20,56 28,52" fill="currentColor" opacity="0.4" />
+
+    <line x1="535" y1="174" x2="535" y2="226" stroke="currentColor" strokeWidth="1" strokeDasharray="3 3" opacity="0.3" />
+    <polygon points="531,222 539,222 535,230" fill="currentColor" opacity="0.3" />
+    <text x="450" y="246" fill="currentColor" fontSize="8.5" opacity="0.65">reports hostnames to</text>
+    <text x="450" y="260" fill="currentColor" fontSize="9" fontFamily="monospace" opacity="0.8">x.trustx[.]cc/iispost.php</text>
+    <text x="450" y="274" fill="currentColor" fontSize="9" fontFamily="monospace" opacity="0.8">autohunt/1.0</text>
+
+    <text x="320" y="310" textAnchor="middle" fill="currentColor" fontSize="9.5" opacity="0.6">no operator anywhere in the loop</text>
+  </svg>
+  <p style={{ fontSize: "0.85rem", opacity: 0.7, marginTop: "0.75rem" }}>Patching closes the way in. It does not touch the scheduled tasks, the Defender exclusions or the worm already resident, which is why Microsoft says plainly that patching does not remove existing malware or persistence.</p>
+</div>
 
 Three details there are worth pulling out for defenders. The Defender exclusion attempt means a clean AV report from a compromised host is worth exactly nothing until you have checked the exclusion list, and Microsoft specifically tells you to look for exclusions covering the **ASP.NET temporary compilation directory**. The target selection via IPdeny means the scanning source population is shaped by country lists rather than by anything about your organisation, so there is no targeting signal to read into being hit. And the persistence names are chosen to read as Windows Defender updates in a task list, which is the one place an administrator is least likely to look twice.
 
@@ -445,6 +700,32 @@ The ordering matters: **patch, restart, then rotate keys.** Rotate before the re
 ## Part 3: Detection
 
 Detection for something like this falls into three tiers, and they decay at very different rates. Build all three, but know which is which.
+
+<div style={{ display: "flex", flexDirection: "column", alignItems: "center", margin: "2.5rem 0" }}>
+  <svg viewBox="0 0 640 250" style={{ width: "100%", maxWidth: "620px" }} role="img" aria-label="Three detection tiers and how fast each decays. Tier 1, request shape in the IIS logs, matches the published exploit string and decays in weeks. Tier 2, the compiler under the web server, matches the mechanism and survives variants. Tier 3, artifacts and persistence, matches this campaign and lasts until the infrastructure rotates.">
+    <rect x="20" y="20" width="600" height="58" rx="4" fill="#ef4444" fillOpacity="0.05" stroke="currentColor" strokeOpacity="0.15" />
+    <rect x="20" y="20" width="5" height="58" fill="#ef4444" />
+    <text x="40" y="44" fill="currentColor" fontSize="11.5" fontWeight="bold">Tier 1: request shape, in the IIS logs</text>
+    <text x="40" y="62" fill="currentColor" fontSize="9.5" opacity="0.65">matches the published exploit string, not the vulnerability</text>
+    <rect x="456" y="37" width="160" height="24" rx="12" fill="#ef4444" fillOpacity="0.12" stroke="#ef4444" strokeOpacity="0.45" />
+    <text x="536" y="53" textAnchor="middle" fill="currentColor" fontSize="9.5">decays in weeks</text>
+
+    <rect x="20" y="90" width="600" height="58" rx="4" fill="#10b981" fillOpacity="0.05" stroke="currentColor" strokeOpacity="0.15" />
+    <rect x="20" y="90" width="5" height="58" fill="#10b981" />
+    <text x="40" y="114" fill="currentColor" fontSize="11.5" fontWeight="bold">Tier 2: the compiler under the web server</text>
+    <text x="40" y="132" fill="currentColor" fontSize="9.5" opacity="0.65">matches the mechanism: w3wp.exe to vbc.exe to a shell</text>
+    <rect x="456" y="107" width="160" height="24" rx="12" fill="#10b981" fillOpacity="0.12" stroke="#10b981" strokeOpacity="0.45" />
+    <text x="536" y="123" textAnchor="middle" fill="currentColor" fontSize="9.5">survives variants</text>
+
+    <rect x="20" y="160" width="600" height="58" rx="4" fill="#f59e0b" fillOpacity="0.05" stroke="currentColor" strokeOpacity="0.15" />
+    <rect x="20" y="160" width="5" height="58" fill="#f59e0b" />
+    <text x="40" y="184" fill="currentColor" fontSize="11.5" fontWeight="bold">Tier 3: artifacts and persistence</text>
+    <text x="40" y="202" fill="currentColor" fontSize="9.5" opacity="0.65">matches this campaign: dropped files, tasks, AV exclusions</text>
+    <rect x="456" y="177" width="160" height="24" rx="12" fill="#f59e0b" fillOpacity="0.12" stroke="#f59e0b" strokeOpacity="0.45" />
+    <text x="536" y="193" textAnchor="middle" fill="currentColor" fontSize="9">until infrastructure rotates</text>
+  </svg>
+  <p style={{ fontSize: "0.85rem", opacity: 0.7, marginTop: "0.75rem" }}>All three are worth building. Only the middle one is still true after the next variant.</p>
+</div>
 
 ### Tier 1: request shape, in the IIS logs
 
